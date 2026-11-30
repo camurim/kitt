@@ -1007,292 +1007,343 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _openPersonaSettings() async {
-    final KittPersonaConfig current = _controller.persona;
-    final TextEditingController nameCtrl =
-        TextEditingController(text: current.driverName);
-    String lang = current.languageCode;
-    String voice = current.voiceName;
-    double sarcasm = current.sarcasmLevel;
+    String? pendingNavigation;
 
-    final KittPersonaConfig? result = await showModalBottomSheet<KittPersonaConfig>(
+    final KittPersonaConfig? result =
+        await showModalBottomSheet<KittPersonaConfig>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF121218),
       builder: (BuildContext ctx) {
-        return StatefulBuilder(
-          builder: (BuildContext ctx, StateSetter setModalState) {
-            return SingleChildScrollView(
-              child: Padding(
-                padding: EdgeInsets.only(
-                  left: 20,
-                  right: 20,
-                  top: 20,
-                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                  const Text(
-                    'PARÂMETROS DA PERSONA KITT',
-                    style: TextStyle(
-                      color: Color(0xFFFF5252),
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.5,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: nameCtrl,
-                    style: const TextStyle(color: Colors.white),
-                    decoration: const InputDecoration(
-                      labelText: 'Nome do motorista',
-                      labelStyle: TextStyle(color: Colors.white70),
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          isExpanded: true,
-                          value: lang,
-                          dropdownColor: const Color(0xFF1C1C24),
-                          style: const TextStyle(color: Colors.white),
-                          decoration: const InputDecoration(
-                            labelText: 'Idioma',
-                            labelStyle: TextStyle(color: Colors.white70),
-                            border: OutlineInputBorder(),
-                          ),
-                          items: const <DropdownMenuItem<String>>[
-                            DropdownMenuItem<String>(
-                              value: 'pt-BR',
-                              child: Text('Português (BR)'),
-                            ),
-                            DropdownMenuItem<String>(
-                              value: 'en-US',
-                              child: Text('English (US)'),
-                            ),
-                          ],
-                          onChanged: (String? v) {
-                            if (v != null) setModalState(() => lang = v);
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          isExpanded: true,
-                          value: voice,
-                          dropdownColor: const Color(0xFF1C1C24),
-                          style: const TextStyle(color: Colors.white),
-                          decoration: const InputDecoration(
-                            labelText: 'Voz Gemini',
-                            labelStyle: TextStyle(color: Colors.white70),
-                            border: OutlineInputBorder(),
-                          ),
-                          items: KittConfig.availableVoices
-                              .map(
-                                (String v) => DropdownMenuItem<String>(
-                                  value: v,
-                                  child: Text(v),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (String? v) {
-                            if (v != null) setModalState(() => voice = v);
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  Text(
-                    'Nível de ironia/sarcasmo: ${(sarcasm * 100).round()}%',
-                    style: const TextStyle(color: Colors.white70, fontSize: 13),
-                  ),
-                  Slider(
-                    value: sarcasm,
-                    activeColor: const Color(0xFFFF2424),
-                    onChanged: (double v) => setModalState(() => sarcasm = v),
-                  ),
-                  const SizedBox(height: 6),
-                  Material(
-                    color: const Color(0xFF181822),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: const BorderSide(color: Color(0xFF2D2D3B)),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: SwitchListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 2,
-                      ),
-                      activeThumbColor: const Color(0xFFFF2424),
-                      activeTrackColor: const Color(0x66FF2424),
-                      secondary: Icon(
-                        _controller.keepScreenOn
-                            ? Icons.light_mode
-                            : Icons.bedtime_outlined,
-                        color: _controller.keepScreenOn
-                            ? const Color(0xFFFFD54F)
-                            : Colors.white38,
-                        size: 20,
-                      ),
-                      title: const Text(
-                        'Manter tela sempre ligada',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                        ),
-                      ),
-                      subtitle: const Text(
-                        'Impede o visor de apagar no suporte do carro',
-                        style: TextStyle(color: Colors.white54, fontSize: 11),
-                      ),
-                      value: _controller.keepScreenOn,
-                      onChanged: (bool v) async {
-                        await _controller.setKeepScreenOn(v);
-                        setModalState(() {});
-                      },
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Material(
-                    color: const Color(0xFF181822),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: BorderSide(
-                        color: _controller.wakeWordEnabled
-                            ? const Color(0x8800E5FF)
-                            : const Color(0xFF2D2D3B),
-                      ),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: SwitchListTile(
-                      key: const ValueKey<String>('wake_word_settings_switch'),
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 2,
-                      ),
-                      activeThumbColor: const Color(0xFF00E5FF),
-                      activeTrackColor: const Color(0x5500E5FF),
-                      secondary: Icon(
-                        _controller.wakeWordEnabled
-                            ? Icons.hearing
-                            : Icons.hearing_disabled,
-                        color: _controller.wakeWordEnabled
-                            ? const Color(0xFF00E5FF)
-                            : Colors.white38,
-                        size: 20,
-                      ),
-                      title: const Text(
-                        'ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 12.5,
-                        ),
-                      ),
-                      subtitle: const Text(
-                        'Escuta silenciosa para "KITT" ou "Ei KITT" sem tocar na tela',
-                        style: TextStyle(color: Colors.white54, fontSize: 11),
-                      ),
-                      value: _controller.wakeWordEnabled,
-                      onChanged: (bool v) async {
-                        await _controller.setWakeWordEnabled(v);
-                        setModalState(() {});
-                      },
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFFFFD54F),
-                        side: const BorderSide(color: Color(0xFFFFB300)),
-                      ),
-                      onPressed: () {
-                        Navigator.of(ctx).pop();
-                        _openFlagDossiersPage();
-                      },
-                      icon: const Icon(Icons.folder_special_outlined, size: 18),
-                      label: const Text('DOSSIÊS / DATABASE F.L.A.G.'),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF00E5FF),
-                        side: const BorderSide(color: Color(0xAA00E5FF)),
-                      ),
-                      onPressed: () {
-                        Navigator.of(ctx).pop();
-                        _openFlagMissionsPage();
-                      },
-                      icon: const Icon(Icons.event_note_outlined, size: 18),
-                      label: const Text('MISSÕES / CALENDÁRIO F.L.A.G.'),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      key: const ValueKey<String>('settings_obd_link_btn'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF69F0AE),
-                        side: const BorderSide(color: Color(0xAA00E676)),
-                      ),
-                      onPressed: () {
-                        Navigator.of(ctx).pop();
-                        _openObdTelemetryPage();
-                      },
-                      icon: const Icon(Icons.bluetooth_connected, size: 18),
-                      label: const Text('LINK DE TELEMETRIA / OBD-II'),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFFF2424),
-                      ),
-                      onPressed: () {
-                        Navigator.of(ctx).pop(
-                          current.copyWith(
-                            driverName: nameCtrl.text.trim().isEmpty
-                                ? 'Michael'
-                                : nameCtrl.text.trim(),
-                            languageCode: lang,
-                            voiceName: voice,
-                            sarcasmLevel: sarcasm,
-                          ),
-                        );
-                      },
-                      child: const Text('SALVAR E RECONECTAR'),
-                    ),
-                  ),
-                ],
-                ),
-              ),
-            );
+        return _PersonaSettingsSheet(
+          controller: _controller,
+          onNavigateTo: (String target) {
+            pendingNavigation = target;
+            Navigator.of(ctx).pop();
           },
         );
       },
     );
 
-    nameCtrl.dispose();
+    if (!mounted) return;
     if (result != null) {
       await _controller.updatePersona(result);
+      return;
     }
+
+    if (pendingNavigation != null) {
+      final String target = pendingNavigation!;
+      // Aguarda o próximo frame após o pop do BottomSheet antes de empilhar nova rota.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        switch (target) {
+          case 'dossiers':
+            _openFlagDossiersPage();
+            break;
+          case 'missions':
+            _openFlagMissionsPage();
+            break;
+          case 'obd':
+            _openObdTelemetryPage();
+            break;
+        }
+      });
+    }
+  }
+}
+
+class _PersonaSettingsSheet extends StatefulWidget {
+  const _PersonaSettingsSheet({
+    required this.controller,
+    required this.onNavigateTo,
+  });
+
+  final HomeController controller;
+  final void Function(String target) onNavigateTo;
+
+  @override
+  State<_PersonaSettingsSheet> createState() => _PersonaSettingsSheetState();
+}
+
+class _PersonaSettingsSheetState extends State<_PersonaSettingsSheet> {
+  late final TextEditingController _nameCtrl;
+  late String _lang;
+  late String _voice;
+  late double _sarcasm;
+
+  @override
+  void initState() {
+    super.initState();
+    final KittPersonaConfig current = widget.controller.persona;
+    _nameCtrl = TextEditingController(text: current.driverName);
+    _lang = current.languageCode;
+    _voice = current.voiceName;
+    _sarcasm = current.sarcasmLevel;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final HomeController ctrl = widget.controller;
+    final KittPersonaConfig current = ctrl.persona;
+
+    return SingleChildScrollView(
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 20,
+          right: 20,
+          top: 20,
+          bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Text(
+              'PARÂMETROS DA PERSONA KITT',
+              style: TextStyle(
+                color: Color(0xFFFF5252),
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1.5,
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _nameCtrl,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Nome do motorista',
+                labelStyle: TextStyle(color: Colors.white70),
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    isExpanded: true,
+                    initialValue: _lang,
+                    dropdownColor: const Color(0xFF1C1C24),
+                    style: const TextStyle(color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Idioma',
+                      labelStyle: TextStyle(color: Colors.white70),
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const <DropdownMenuItem<String>>[
+                      DropdownMenuItem<String>(
+                        value: 'pt-BR',
+                        child: Text('Português (BR)'),
+                      ),
+                      DropdownMenuItem<String>(
+                        value: 'en-US',
+                        child: Text('English (US)'),
+                      ),
+                    ],
+                    onChanged: (String? v) {
+                      if (v != null) setState(() => _lang = v);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    isExpanded: true,
+                    initialValue: _voice,
+                    dropdownColor: const Color(0xFF1C1C24),
+                    style: const TextStyle(color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Voz Gemini',
+                      labelStyle: TextStyle(color: Colors.white70),
+                      border: OutlineInputBorder(),
+                    ),
+                    items: KittConfig.availableVoices
+                        .map(
+                          (String v) => DropdownMenuItem<String>(
+                            value: v,
+                            child: Text(v),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (String? v) {
+                      if (v != null) setState(() => _voice = v);
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              'Nível de ironia/sarcasmo: ${(_sarcasm * 100).round()}%',
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            Slider(
+              value: _sarcasm,
+              activeColor: const Color(0xFFFF2424),
+              onChanged: (double v) => setState(() => _sarcasm = v),
+            ),
+            const SizedBox(height: 6),
+            Material(
+              color: const Color(0xFF181822),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: const BorderSide(color: Color(0xFF2D2D3B)),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: SwitchListTile(
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 2,
+                ),
+                activeThumbColor: const Color(0xFFFF2424),
+                activeTrackColor: const Color(0x66FF2424),
+                secondary: Icon(
+                  ctrl.keepScreenOn
+                      ? Icons.light_mode
+                      : Icons.bedtime_outlined,
+                  color: ctrl.keepScreenOn
+                      ? const Color(0xFFFFD54F)
+                      : Colors.white38,
+                  size: 20,
+                ),
+                title: const Text(
+                  'Manter tela sempre ligada',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13,
+                  ),
+                ),
+                subtitle: const Text(
+                  'Impede o visor de apagar no suporte do carro',
+                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+                value: ctrl.keepScreenOn,
+                onChanged: (bool v) async {
+                  await ctrl.setKeepScreenOn(v);
+                  if (mounted) setState(() {});
+                },
+              ),
+            ),
+            const SizedBox(height: 8),
+            Material(
+              color: const Color(0xFF181822),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: BorderSide(
+                  color: ctrl.wakeWordEnabled
+                      ? const Color(0x8800E5FF)
+                      : const Color(0xFF2D2D3B),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: SwitchListTile(
+                key: const ValueKey<String>('wake_word_settings_switch'),
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 2,
+                ),
+                activeThumbColor: const Color(0xFF00E5FF),
+                activeTrackColor: const Color(0x5500E5FF),
+                secondary: Icon(
+                  ctrl.wakeWordEnabled ? Icons.hearing : Icons.hearing_disabled,
+                  color: ctrl.wakeWordEnabled
+                      ? const Color(0xFF00E5FF)
+                      : Colors.white38,
+                  size: 20,
+                ),
+                title: const Text(
+                  'ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12.5,
+                  ),
+                ),
+                subtitle: const Text(
+                  'Escuta silenciosa para "KITT" ou "Ei KITT" sem tocar na tela',
+                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+                value: ctrl.wakeWordEnabled,
+                onChanged: (bool v) async {
+                  await ctrl.setWakeWordEnabled(v);
+                  if (mounted) setState(() {});
+                },
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFFFFD54F),
+                  side: const BorderSide(color: Color(0xFFFFB300)),
+                ),
+                onPressed: () => widget.onNavigateTo('dossiers'),
+                icon: const Icon(Icons.folder_special_outlined, size: 18),
+                label: const Text('DOSSIÊS / DATABASE F.L.A.G.'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF00E5FF),
+                  side: const BorderSide(color: Color(0xAA00E5FF)),
+                ),
+                onPressed: () => widget.onNavigateTo('missions'),
+                icon: const Icon(Icons.event_note_outlined, size: 18),
+                label: const Text('MISSÕES / CALENDÁRIO F.L.A.G.'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const ValueKey<String>('settings_obd_link_btn'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF69F0AE),
+                  side: const BorderSide(color: Color(0xAA00E676)),
+                ),
+                onPressed: () => widget.onNavigateTo('obd'),
+                icon: const Icon(Icons.bluetooth_connected, size: 18),
+                label: const Text('LINK DE TELEMETRIA / OBD-II'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFFF2424),
+                ),
+                onPressed: () {
+                  Navigator.of(context).pop(
+                    current.copyWith(
+                      driverName: _nameCtrl.text.trim().isEmpty
+                          ? 'Michael'
+                          : _nameCtrl.text.trim(),
+                      languageCode: _lang,
+                      voiceName: _voice,
+                      sarcasmLevel: _sarcasm,
+                    ),
+                  );
+                },
+                child: const Text('SALVAR E RECONECTAR'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
