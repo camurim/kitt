@@ -12,11 +12,14 @@ import 'package:kitturbo/managers/flag_mission_service.dart';
 import 'package:kitturbo/managers/gemini_live_client.dart';
 import 'package:kitturbo/managers/home_controller.dart';
 import 'package:kitturbo/managers/kitt_backup_service.dart';
+import 'package:kitturbo/managers/mic_stream_manager.dart';
 import 'package:kitturbo/managers/notification_filter_manager.dart';
 import 'package:kitturbo/managers/phone_call_manager.dart';
 import 'package:kitturbo/managers/vehicle_telemetry_service.dart';
+import 'package:kitturbo/managers/wake_word_service.dart';
 import 'package:kitturbo/models/aux_slot_config.dart';
 import 'package:kitturbo/models/kitt_state.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('KittPersonaConfig', () {
@@ -65,6 +68,7 @@ void main() {
           'send_flag_transmission_reply',
           'scan_environment',
           'call_contact',
+          'end_voice_conversation',
           'trigger_system_effect',
         ]),
       );
@@ -105,6 +109,13 @@ void main() {
 
     test('synthesizes valid WAV buffer for F.L.A.G. transmission sent beep SFX', () {
       final Uint8List wav = AudioEngineManager.buildTransmissionSentBeepWavBytes();
+      expect(wav.length, greaterThan(44));
+      expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
+      expect(String.fromCharCodes(wav.sublist(8, 12)), 'WAVE');
+    });
+
+    test('synthesizes valid WAV buffer for Wake Word HUD activation SFX', () {
+      final Uint8List wav = AudioEngineManager.buildWakeWordActivationWavBytes();
       expect(wav.length, greaterThan(44));
       expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
       expect(String.fromCharCodes(wav.sublist(8, 12)), 'WAVE');
@@ -753,4 +764,255 @@ void main() {
       await client.dispose();
     });
   });
+
+  group('WakeWordService & Exclusive Mic Anti-Conflict', () {
+    test('matches phonetic wake word variations in pt_BR and en_US and rejects false positives', () {
+      expect(WakeWordService.matchesWakeWord('KITT'), isTrue);
+      expect(WakeWordService.matchesWakeWord('Ei KITT'), isTrue);
+      expect(WakeWordService.matchesWakeWord('ei kit ativa o turbo'), isTrue);
+      expect(WakeWordService.matchesWakeWord('quitte, qual a velocidade?'), isTrue);
+      expect(WakeWordService.matchesWakeWord('Hey Kit'), isTrue);
+      expect(WakeWordService.matchesWakeWord('K.I.T.T. está online?'), isTrue);
+      expect(WakeWordService.matchesWakeWord('quiti'), isTrue);
+
+      expect(WakeWordService.matchesWakeWord(''), isFalse);
+      expect(WakeWordService.matchesWakeWord('arquitetura moderna'), isFalse);
+      expect(WakeWordService.matchesWakeWord('mosquito na estrada'), isFalse);
+      expect(WakeWordService.matchesWakeWord('kitnet no centro'), isFalse);
+    });
+
+    test('resolves preferred locale between pt_BR and en_US', () {
+      const List<String> locales = <String>['es_ES', 'en_US', 'pt_BR'];
+      expect(WakeWordService.resolveLocaleId(locales, 'pt-BR'), 'pt_BR');
+      expect(WakeWordService.resolveLocaleId(locales, 'en-US'), 'en_US');
+      expect(
+        WakeWordService.resolveLocaleId(const <String>['en_US'], 'pt-BR'),
+        'en_US',
+      );
+    });
+
+    test('restarts silently on timeout, stops immediately on partial wake word, and resumes after live session', () async {
+      final _FakeSpeechBackend backend = _FakeSpeechBackend();
+      final WakeWordService svc = WakeWordService(
+        backend: backend,
+        requestMicPermission: () async => true,
+        hardwareReleaseDelay: Duration.zero,
+        normalRestartDelay: const Duration(milliseconds: 20),
+        errorRestartDelay: const Duration(milliseconds: 30),
+      );
+
+      final List<String> detected = <String>[];
+      final sub = svc.onWakeWordDetected.listen(detected.add);
+
+      final bool enabled = await svc.enable();
+      expect(enabled, isTrue);
+      expect(svc.status.value, WakeWordStatus.standbyListening);
+      expect(backend.listenCount, 1);
+      expect(backend.lastLocaleId, 'pt_BR');
+
+      // Simula timeout silencioso do SpeechRecognizer -> deve reiniciar automaticamente
+      backend.simulateStatus('done');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(backend.listenCount, 2);
+      expect(svc.status.value, WakeWordStatus.standbyListening);
+
+      // Simula erro transitório de timeout -> também reinicia sem falhar
+      backend.simulateError('error_speech_timeout', false);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(backend.listenCount, 3);
+
+      // Simula resultado parcial contendo "ei kit" -> para imediatamente e emite wake
+      backend.simulatePartialResult('ei kit');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(backend.isListening, isFalse);
+      expect(svc.status.value, WakeWordStatus.suspendedForLive);
+      expect(detected, <String>['ei kit']);
+
+      // Reativa após fim da sessão Live API
+      await svc.resumeAfterLiveSession();
+      expect(backend.isListening, isTrue);
+      expect(svc.status.value, WakeWordStatus.standbyListening);
+      expect(backend.listenCount, 4);
+
+      await sub.cancel();
+      await svc.dispose();
+    });
+
+    test('HomeController dismisses scanner, activates mic exclusively, and re-enables wake word on silence timeout', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const List<String> mockedChannels = <String>[
+        'xyz.luan/audioplayers.global',
+        'xyz.luan/audioplayers',
+        'com.llfbandit.record/messages',
+        'com.kitt.project/android_auto',
+      ];
+      for (final String ch in mockedChannels) {
+        messenger.setMockMethodCallHandler(MethodChannel(ch), (_) async => null);
+      }
+      addTearDown(() {
+        for (final String ch in mockedChannels) {
+          messenger.setMockMethodCallHandler(MethodChannel(ch), null);
+        }
+      });
+
+      final _FakeSpeechBackend backend = _FakeSpeechBackend();
+      final WakeWordService wakeSvc = WakeWordService(
+        backend: backend,
+        requestMicPermission: () async => true,
+        hardwareReleaseDelay: Duration.zero,
+        normalRestartDelay: const Duration(milliseconds: 20),
+      );
+      final _FakeMicStreamManager fakeMic = _FakeMicStreamManager();
+      final _FakeGeminiLiveClient fakeLive = _FakeGeminiLiveClient();
+
+      final HomeController ctrl = HomeController(
+        liveClient: fakeLive,
+        micManager: fakeMic,
+        wakeWordService: wakeSvc,
+        micSilenceTimeout: const Duration(milliseconds: 80),
+      );
+
+      // Liga a preferência hands-free e salva no SharedPreferences
+      await ctrl.setWakeWordEnabled(true);
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(HomeController.wakeWordEnabledPrefKey), isTrue);
+      expect(backend.isListening, isTrue);
+
+      // Ativa Modo Stand-by / Scanner
+      ctrl.setStandbyScannerActive(true);
+      expect(ctrl.isStandbyScannerActive, isTrue);
+
+      // Detecta "KITT" em resultado parcial
+      backend.simulatePartialResult('kitt');
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // WakeWord parou, Scanner recolheu e Mic Live API ativou sem disputa de hardware
+      expect(backend.isListening, isFalse);
+      expect(ctrl.isStandbyScannerActive, isFalse);
+      expect(ctrl.isMicActive, isTrue);
+      expect(fakeMic.isRecording, isTrue);
+
+      // Aguarda timeout de silêncio (80ms neste teste, 15s em produção)
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      // Microfone Live API foi liberado e WakeWordService foi reativado automaticamente
+      expect(ctrl.isMicActive, isFalse);
+      expect(fakeMic.isRecording, isFalse);
+      expect(backend.isListening, isTrue);
+      expect(wakeSvc.status.value, WakeWordStatus.standbyListening);
+
+      ctrl.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+  });
+}
+
+class _FakeSpeechBackend implements SpeechRecognizerBackend {
+  bool _listening = false;
+  int listenCount = 0;
+  String? lastLocaleId;
+  void Function(String status)? _onStatus;
+  void Function(String errorMsg, bool permanent)? _onError;
+  void Function(String recognizedWords, bool finalResult)? _onResult;
+
+  @override
+  bool get isListening => _listening;
+
+  @override
+  Future<bool> initialize({
+    required void Function(String status) onStatus,
+    required void Function(String errorMsg, bool permanent) onError,
+  }) async {
+    _onStatus = onStatus;
+    _onError = onError;
+    return true;
+  }
+
+  @override
+  Future<List<String>> locales() async => const <String>['pt_BR', 'en_US'];
+
+  @override
+  Future<void> listen({
+    required String? localeId,
+    required void Function(String recognizedWords, bool finalResult) onResult,
+    required Duration listenFor,
+    required Duration pauseFor,
+  }) async {
+    listenCount++;
+    lastLocaleId = localeId;
+    _onResult = onResult;
+    _listening = true;
+  }
+
+  @override
+  Future<void> stop() async {
+    _listening = false;
+  }
+
+  @override
+  Future<void> cancel() async {
+    _listening = false;
+  }
+
+  void simulatePartialResult(String words) {
+    _onResult?.call(words, false);
+  }
+
+  void simulateStatus(String status) {
+    if (status == 'done' || status == 'notListening') {
+      _listening = false;
+    }
+    _onStatus?.call(status);
+  }
+
+  void simulateError(String msg, bool permanent) {
+    _listening = false;
+    _onError?.call(msg, permanent);
+  }
+}
+
+class _FakeMicStreamManager extends MicStreamManager {
+  bool _fakeRecording = false;
+
+  @override
+  bool get isRecording => _fakeRecording;
+
+  @override
+  Future<bool> startStreaming(void Function(Uint8List pcm16kChunk) onChunk) async {
+    _fakeRecording = true;
+    return true;
+  }
+
+  @override
+  Future<void> stopStreaming() async {
+    _fakeRecording = false;
+    micLevel.value = 0.0;
+  }
+
+  @override
+  Future<void> dispose() async {
+    _fakeRecording = false;
+    micLevel.dispose();
+  }
+}
+
+class _FakeGeminiLiveClient extends GeminiLiveClient {
+  @override
+  bool get isReady => true;
+
+  @override
+  Future<void> connect({
+    required String apiKey,
+    required String model,
+    required KittPersonaConfig persona,
+    required DriveMode currentMode,
+    List<AuxSlotConfig> auxSlots = const <AuxSlotConfig>[],
+    String flagDossiersMarkdown = '',
+    bool resetResumption = false,
+  }) async {
+    handleIncomingMessageForTest('{"setupComplete":{}}');
+  }
 }

@@ -312,7 +312,8 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 200));
 
-    // Página 1: 5 botões na esquerda (sem OIL duplicado) e 6 na direita
+    // Página 1: 5 botões na esquerda (sem OIL duplicado) e 6 na direita + indicador Wake Word
+    expect(find.byKey(const ValueKey<String>('wake_word_indicator_btn')), findsOneWidget);
     expect(find.text('NORMAL'), findsOneWidget);
     expect(find.text('PURSUIT'), findsOneWidget);
     expect(find.text('AIR'), findsOneWidget);
@@ -336,6 +337,16 @@ void main() {
     await tester.tap(find.text('MICRO JAM'));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text(GadgetType.microJam.hudAlert), findsOneWidget);
+
+    // Abre as configurações e valida a chave ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")
+    await tester.tap(find.byTooltip('Configurar Persona do KITT'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('wake_word_settings_switch')), findsOneWidget);
+    Navigator.of(tester.element(find.text('ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")'))).pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 7));

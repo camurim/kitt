@@ -17,12 +17,14 @@ class KittScannerOverlay extends StatefulWidget {
     required this.onWakeWithMic,
     this.voiceLevelListenable,
     this.enableAudio = true,
+    this.wakeWordListening = false,
   });
 
   final VoidCallback onWake;
   final VoidCallback onWakeWithMic;
   final ValueListenable<double>? voiceLevelListenable;
   final bool enableAudio;
+  final bool wakeWordListening;
 
   @override
   State<KittScannerOverlay> createState() => _KittScannerOverlayState();
@@ -222,10 +224,12 @@ class _KittScannerOverlayState extends State<KittScannerOverlay>
                           children: <Widget>[
                             _buildScannerBar(),
                             const SizedBox(height: 28),
-                            const Text(
-                              'TOQUE NA TELA PARA ATIVAR O PAINEL',
+                            Text(
+                              widget.wakeWordListening
+                                  ? 'DIGA "KITT" OU TOQUE NA TELA PARA ATIVAR'
+                                  : 'TOQUE NA TELA PARA ATIVAR O PAINEL',
                               textAlign: TextAlign.center,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 fontFamily: 'monospace',
                                 color: Color(0xFF7A7A8C),
                                 fontSize: 11,

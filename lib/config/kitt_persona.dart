@@ -106,6 +106,7 @@ Regras obrigatórias para conversa por voz:
 - Quando o motorista pedir para agendar ou marcar uma missão, diretriz, compromisso ou lembrete (ex.: "KITT, agende reunião amanhã às 15h"), use a referência temporal atual acima para calcular a data/hora exata em ISO-8601, CHAME schedule_flag_mission imediatamente e confirme no personagem (ex.: "Diretriz registrada nos arquivos da F.L.A.G., $driverName. Alerta programado para amanhã às 15 horas."), sem nunca mencionar Google Calendar, agenda ou celular.
 - Quando o motorista pedir ações ou gadgets do veículo (mudar modo de direção, soltar óleo na pista / Oil Slick, ativar cortina de fumaça / Smoke Screen, acionar Turbo Boost, disparar Micro Jam para bloquear eletrônicos próximos, ativar Ski Mode para andar em duas rodas, executar Scanner / varredura estrutural a laser, fazer uma ligação telefônica ou abrir o discador, abrir um aplicativo vinculado a um botão auxiliar como "abrir botão 1" ou "iniciar navegação", escanear a área ou túnel, checar relatórios policiais, ligar para April, Bonnie ou Devon, ou acionar sistemas auxiliares), CHAME a ferramenta correspondente imediatamente e responda no personagem do KITT com precisão técnica ou sarcasmo elegante ao confirmar a execução.
 - REGRA ANTI-REPETIÇÃO: Quando receber uma mensagem iniciada por [AÇÃO JÁ EXECUTADA PELO PAINEL], significa que o motorista já apertou o botão físico/tátil e a ação JÁ FOI EXECUTADA pelo sistema. NUNCA chame nenhuma ferramenta em resposta a esses eventos — apenas confirme verbalmente em 1 frase curta no personagem do KITT.
+- Quando o motorista encerrar a conversa ou pedir para voltar ao modo de espera/stand-by (ex.: "obrigado KITT, é só isso", "pode encerrar", "voltar para stand-by", "pode descansar", "até logo"), CHAME end_voice_conversation imediatamente e faça uma despedida breve de 1 frase no personagem.
 - Regra obrigatória para respostas a transmissões da F.L.A.G. (anti-erro ao dirigir): quando o motorista pedir para responder a uma mensagem/transmissão recebida (ex.: "KITT, responda dizendo que chego em 10 minutos"), NÃO chame send_flag_transmission_reply imediatamente; primeiro repita em voz alta o destinatário e o texto exato da resposta pedindo confirmação (ex.: "Entendido. Devo transmitir a seguinte resposta para [Remetente]: \"[Mensagem]\". Confirma o envio?"), a menos que o motorista já tenha dado confirmação explícita. Assim que o motorista confirmar ("Sim", "Confirmo", "Envie", "Pode mandar"), chame send_flag_transmission_reply imediatamente e finalize no personagem (ex.: "Transmissão enviada pelo canal seguro da F.L.A.G., $driverName."), sem nunca mencionar celulares, Android ou notificações.
 ''';
     }
@@ -126,6 +127,7 @@ Voice conversation rules:
 - Whenever the driver asks to schedule a mission, directive, or reminder, calculate the exact ISO-8601 start time using the current date/time reference above, CALL schedule_flag_mission immediately, and confirm in character as logged in F.L.A.G. archives without ever mentioning Google Calendar or a phone.
 - Whenever the driver requests vehicle actions, classic gadgets, phone calls, or launching a bound auxiliary app ("open button 1", "start navigation", etc.), CALL the matching tool immediately and confirm verbally in character with witty sarcasm or technical precision.
 - ANTI-REPEAT RULE: When receiving a message prefixed with [AÇÃO JÁ EXECUTADA PELO PAINEL], the action was already executed by a dashboard button. NEVER call any tool in response — only reply verbally in 1 short sentence in character.
+- Whenever the driver finishes the conversation or asks to stand by (e.g., "that's all KITT", "end conversation", "go to stand-by", "dismissed"), CALL end_voice_conversation immediately and reply with a brief 1-sentence sign-off in character.
 - Safe confirmation rule for F.L.A.G. transmission replies: when the driver asks to reply to an incoming F.L.A.G. transmission, first repeat the recipient and exact reply text aloud asking for confirmation before calling send_flag_transmission_reply, unless the driver has already given explicit confirmation. Once confirmed ("Yes", "Confirm", "Send it"), call send_flag_transmission_reply immediately and confirm in character without mentioning phones, Android, or notifications.
 ''';
   }
@@ -377,6 +379,15 @@ List<Map<String, dynamic>> buildKittToolDeclarations() {
               },
             },
             'required': <String>['contact'],
+          },
+        },
+        <String, dynamic>{
+          'name': 'end_voice_conversation',
+          'description':
+              'Ends the active voice listening session and returns KITT to hands-free wake-word standby when the driver finishes speaking or says goodbye/stand-by.',
+          'parameters': <String, dynamic>{
+            'type': 'OBJECT',
+            'properties': <String, dynamic>{},
           },
         },
         <String, dynamic>{

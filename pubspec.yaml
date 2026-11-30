@@ -26,6 +26,7 @@ dependencies:
   share_plus: ^10.1.4
   file_picker: ^8.1.7
   device_calendar: ^4.3.3
+  speech_to_text: ^7.5.0
 
 dev_dependencies:
   flutter_test:

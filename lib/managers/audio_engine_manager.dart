@@ -417,6 +417,79 @@ class AudioEngineManager {
     return wav.buffer.asUint8List();
   }
 
+  /// Toca um efeito sonoro curto de ativação do HUD quando a palavra-chave "KITT"
+  /// desperta o assistente em modo hands-free.
+  /// Usa `audio/wake_hud.mp3` se existir ou sintetiza um pulso HUD retrô em memória.
+  Future<void> playWakeWordActivationSfx() async {
+    await _acquireDuckingFocus();
+    try {
+      await _sfxPlayer.stop();
+      await _sfxPlayer.play(ap.AssetSource('audio/wake_hud.mp3'));
+      _scheduleFocusRelease(delay: const Duration(milliseconds: 700));
+      return;
+    } catch (_) {
+      // Fallback para síntese do efeito sonoro curto de ativação do HUD.
+    }
+
+    try {
+      final Uint8List wavBytes = buildWakeWordActivationWavBytes();
+      await _sfxPlayer.stop();
+      await _sfxPlayer.play(ap.BytesSource(wavBytes, mimeType: 'audio/wav'));
+      _scheduleFocusRelease(delay: const Duration(milliseconds: 650));
+    } catch (_) {
+      _scheduleFocusRelease();
+    }
+  }
+
+  /// Gera um buffer WAV 16-bit mono (16 kHz, 220 ms) com pulso eletrônico curto
+  /// de ativação do HUD do KITT (duplo tom ascendente futurista).
+  static Uint8List buildWakeWordActivationWavBytes() {
+    const int sampleRate = 16000;
+    const int durationMs = 220;
+    const int numSamples = (sampleRate * durationMs) ~/ 1000;
+    const int dataBytes = numSamples * 2;
+    final ByteData wav = ByteData(44 + dataBytes);
+
+    wav.setUint32(0, 0x52494646, Endian.big); // "RIFF"
+    wav.setUint32(4, 36 + dataBytes, Endian.little);
+    wav.setUint32(8, 0x57415645, Endian.big); // "WAVE"
+    wav.setUint32(12, 0x666d7420, Endian.big); // "fmt "
+    wav.setUint32(16, 16, Endian.little);
+    wav.setUint16(20, 1, Endian.little);
+    wav.setUint16(22, 1, Endian.little);
+    wav.setUint32(24, sampleRate, Endian.little);
+    wav.setUint32(28, sampleRate * 2, Endian.little);
+    wav.setUint16(32, 2, Endian.little);
+    wav.setUint16(34, 16, Endian.little);
+    wav.setUint32(36, 0x64617461, Endian.big); // "data"
+    wav.setUint32(40, dataBytes, Endian.little);
+
+    for (int i = 0; i < numSamples; i++) {
+      final double ms = (i / sampleRate) * 1000.0;
+      final double t = i / sampleRate;
+      double amp = 0.0;
+      double freq = 880.0;
+
+      if (ms < 90) {
+        freq = 880.0 + (ms / 90.0) * 220.0;
+        amp = ms < 10 ? ms / 10.0 : (ms > 75 ? (90.0 - ms) / 15.0 : 1.0);
+      } else if (ms >= 105 && ms < 215) {
+        final double local = ms - 105.0;
+        freq = 1320.0 + (local / 110.0) * 320.0;
+        amp = local < 10
+            ? local / 10.0
+            : (local > 88 ? (110.0 - local) / 22.0 : 1.0);
+      }
+
+      final double tone = math.sin(2 * math.pi * freq * t) * 0.78 +
+          math.sin(2 * math.pi * (freq * 1.5) * t) * 0.18;
+      final int sample = (tone * amp * 15500).round().clamp(-32767, 32767);
+      wav.setInt16(44 + i * 2, sample, Endian.little);
+    }
+
+    return wav.buffer.asUint8List();
+  }
+
   void _scheduleLevelDecay() {
     _decayTimer?.cancel();
     _decayTimer = Timer.periodic(const Duration(milliseconds: 60), (Timer t) {

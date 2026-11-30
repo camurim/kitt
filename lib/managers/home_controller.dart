@@ -20,6 +20,7 @@ import 'mic_stream_manager.dart';
 import 'notification_filter_manager.dart';
 import 'phone_call_manager.dart';
 import 'vehicle_telemetry_service.dart';
+import 'wake_word_service.dart';
 
 /// Instância compartilhada do [HomeController] para sobreviver ao ciclo de vida
 /// entre a UI mobile (`HomePage`) e o modo headless do Android Auto.
@@ -56,6 +57,8 @@ class HomeController extends ChangeNotifier {
     FlagDossierService? flagDossierService,
     FlagMissionService? flagMissionService,
     KittBackupService? backupService,
+    WakeWordService? wakeWordService,
+    Duration micSilenceTimeout = const Duration(seconds: 15),
     KittPersonaConfig initialPersona = const KittPersonaConfig(),
   })  : _liveClient = liveClient ?? GeminiLiveClient(),
         _audioEngine = audioEngine ?? AudioEngineManager(),
@@ -70,11 +73,14 @@ class HomeController extends ChangeNotifier {
         _missionService = flagMissionService ?? FlagMissionService(),
         _backupService = backupService ??
             KittBackupService(dossierService: flagDossierService),
+        _wakeWordService = wakeWordService ?? WakeWordService(),
+        _micSilenceTimeout = micSilenceTimeout,
         _persona = initialPersona {
     _transmissionQueue = FlagTransmissionQueue(
       isBusySpeaking: () => _audioEngine.isSpeaking,
       onDeliver: _deliverFlagTransmission,
     );
+    _wakeWordService.setPreferredLanguage(_persona.languageCode);
     _bindStreams();
     _androidAutoBridge.attach(onCommand: handleAndroidAutoCommand);
   }
@@ -90,6 +96,8 @@ class HomeController extends ChangeNotifier {
   final FlagDossierService _dossierService;
   final FlagMissionService _missionService;
   final KittBackupService _backupService;
+  final WakeWordService _wakeWordService;
+  final Duration _micSilenceTimeout;
   Timer? _missionProximityTimer;
   bool _initialBriefingDoneThisSession = false;
   late final FlagTransmissionQueue _transmissionQueue;
@@ -134,6 +142,16 @@ class HomeController extends ChangeNotifier {
   static const String keepScreenOnPrefKey = 'kitt_keep_screen_on';
   bool _keepScreenOn = true;
 
+  // Preferência persistida de ativação por voz hands-free ("KITT") + anti-conflito de microfone
+  static const String wakeWordEnabledPrefKey = 'kitt_wake_word_enabled';
+  static const double _micVoiceActivityThreshold = 0.06;
+  bool _wakeWordEnabled = false;
+  bool _appInForeground = true;
+  bool _standbyScannerActive = false;
+  bool _endMicAfterCurrentTurn = false;
+  Timer? _micSilenceTimer;
+  Timer? _endTurnFallbackTimer;
+
   final List<StreamSubscription<dynamic>> _subs =
       <StreamSubscription<dynamic>>[];
 
@@ -147,6 +165,16 @@ class HomeController extends ChangeNotifier {
   GadgetType? get activeGadget => _activeGadget;
   int get gadgetRunId => _gadgetRunId;
   bool get keepScreenOn => _keepScreenOn;
+  bool get wakeWordEnabled => _wakeWordEnabled;
+  ValueListenable<WakeWordStatus> get wakeWordStatus => _wakeWordService.status;
+  bool get isWakeWordListening => _wakeWordService.isActivelyListening;
+  bool get isStandbyScannerActive => _standbyScannerActive;
+
+  void setStandbyScannerActive(bool active) {
+    if (_standbyScannerActive == active) return;
+    _standbyScannerActive = active;
+    notifyListeners();
+  }
   bool get missionsEnabled => _missionService.enabled;
   Set<String> get missionSelectedCalendarIds =>
       _missionService.selectedCalendarIds;
@@ -224,6 +252,9 @@ class HomeController extends ChangeNotifier {
     _subs.add(
       _liveClient.audioChunks.listen((Uint8List chunk) {
         _audioEngine.enqueuePcmChunk(chunk);
+        if (_isMicActive) {
+          _resetMicSilenceTimer();
+        }
       }),
     );
 
@@ -247,13 +278,31 @@ class HomeController extends ChangeNotifier {
 
     _subs.add(
       _liveClient.turnCompleted.listen((_) {
+        if (_isMicActive) {
+          _resetMicSilenceTimer();
+        }
         _turnDrainTimer?.cancel();
         // Aguarda um breve respiro após turnComplete para finalizar o buffer PCM.
         _turnDrainTimer = Timer(const Duration(milliseconds: 650), () {
           _transmissionQueue.notifySpeechCompleted();
+          if (_endMicAfterCurrentTurn && _isMicActive) {
+            _endMicAfterCurrentTurn = false;
+            _endTurnFallbackTimer?.cancel();
+            unawaited(
+              stopMic(
+                resumeWakeWord: true,
+                hudReason: 'Conversa encerrada por voz — Hands-Free pronto.',
+              ),
+            );
+          }
         });
       }),
     );
+
+    _subs.add(
+      _wakeWordService.onWakeWordDetected.listen(_handleWakeWordDetected),
+    );
+    _wakeWordService.status.addListener(_onWakeWordStatusChanged);
 
     _subs.add(
       _telemetryService.telemetryUpdates.listen((_) => notifyListeners()),
@@ -365,6 +414,7 @@ class HomeController extends ChangeNotifier {
     await _audioEngine.init();
     await _telemetryService.start();
     await connect();
+    await _loadWakeWordPref();
   }
 
   void _startMissionProximityMonitor() {
@@ -518,6 +568,111 @@ class HomeController extends ChangeNotifier {
     }
   }
 
+  void _onWakeWordStatusChanged() {
+    notifyListeners();
+  }
+
+  Future<void> _loadWakeWordPref() async {
+    bool saved = false;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      saved = prefs.getBool(wakeWordEnabledPrefKey) ?? false;
+    } catch (_) {
+      saved = false;
+    }
+    _wakeWordEnabled = saved;
+    _wakeWordService.setPreferredLanguage(_persona.languageCode);
+    if (_wakeWordEnabled && _appInForeground) {
+      final bool ok =
+          await _wakeWordService.enable(startSuspended: _isMicActive);
+      if (!ok) {
+        _wakeWordEnabled = false;
+      }
+    } else if (!_wakeWordEnabled) {
+      await _wakeWordService.disable();
+    }
+    notifyListeners();
+  }
+
+  Future<void> setWakeWordEnabled(bool enabled) async {
+    if (_wakeWordEnabled == enabled &&
+        (!enabled || _wakeWordService.isEnabled)) {
+      return;
+    }
+
+    _wakeWordEnabled = enabled;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(wakeWordEnabledPrefKey, enabled);
+    } catch (_) {}
+
+    if (enabled) {
+      _wakeWordService.setPreferredLanguage(_persona.languageCode);
+      final bool ok = await _wakeWordService.enable(
+        startSuspended: _isMicActive || !_appInForeground,
+      );
+      if (!ok) {
+        _wakeWordEnabled = false;
+        try {
+          final SharedPreferences prefs = await SharedPreferences.getInstance();
+          await prefs.setBool(wakeWordEnabledPrefKey, false);
+        } catch (_) {}
+        _errorMessage =
+            'Ativação por voz indisponível (verifique a permissão de microfone).';
+        notifyListeners();
+        return;
+      }
+      HapticFeedback.selectionClick();
+      _setTransientAction(
+        code: 'wake_word_on',
+        title: 'HANDS-FREE "KITT": ATIVO',
+        detail: 'Diga "KITT" ou "Ei KITT" para iniciar a conversa sem tocar na tela.',
+      );
+    } else {
+      await _wakeWordService.disable();
+      HapticFeedback.selectionClick();
+      _setTransientAction(
+        code: 'wake_word_off',
+        title: 'HANDS-FREE "KITT": DESATIVADO',
+        detail: 'Escuta silenciosa em segundo plano desligada.',
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleWakeWordEnabled() => setWakeWordEnabled(!_wakeWordEnabled);
+
+  Future<void> _handleWakeWordDetected(String matchedPhrase) async {
+    if (_isMicActive) return;
+
+    // 1. Feedback háptico + efeito sonoro curto de ativação do HUD
+    HapticFeedback.mediumImpact();
+    unawaited(_audioEngine.playWakeWordActivationSfx());
+
+    // 2. Recolhe o Modo Stand-by/Scanner caso esteja ativo
+    if (_standbyScannerActive) {
+      _standbyScannerActive = false;
+    }
+
+    _setTransientAction(
+      code: 'wake_word_triggered',
+      title: 'HANDS-FREE // "KITT" DETECTADO',
+      detail: 'Escuta Gemini Live ativada. Pode falar.',
+    );
+
+    // 3. Ativa o microfone da sessão Gemini Live (WakeWordService já liberou o hardware)
+    final bool started = await startMic(fromWakeWord: true);
+    if (!started) {
+      await _resumeWakeWordIfEligible();
+    }
+  }
+
+  Future<void> _resumeWakeWordIfEligible() async {
+    if (_wakeWordEnabled && _appInForeground && !_isMicActive) {
+      await _wakeWordService.resumeAfterLiveSession();
+    }
+  }
+
   Future<void> connect() async {
     _autoReconnectTimer?.cancel();
     _errorMessage = null;
@@ -615,6 +770,7 @@ class HomeController extends ChangeNotifier {
     if (result.isFullJsonBackup) {
       _auxSlots = await _auxAppsManager.loadSlots();
       await _loadKeepScreenOnPref();
+      await _loadWakeWordPref();
       await _missionService.init();
       await _notificationFilter.init();
     }
@@ -655,19 +811,27 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
-    await stopMic();
+    await stopMic(resumeWakeWord: false);
+    await _wakeWordService.suspendForLiveSession();
     await _liveClient.disconnect();
   }
 
   /// Controla a reconexão automática conforme o app está em primeiro plano
   /// (economiza bateria/conexões quando minimizado e reconecta ao voltar).
   Future<void> setAppForeground(bool inForeground) async {
+    _appInForeground = inForeground;
     _liveClient.setAutoReconnectEnabled(inForeground);
-    if (inForeground &&
-        _initialized &&
-        _connectionState == LiveConnectionState.disconnected) {
+    if (!inForeground) {
+      if (!_isMicActive) {
+        await _wakeWordService.suspendForLiveSession();
+      }
+      return;
+    }
+
+    if (_initialized && _connectionState == LiveConnectionState.disconnected) {
       await connect();
     }
+    await _resumeWakeWordIfEligible();
   }
 
   Future<void> toggleMic() async {
@@ -676,40 +840,121 @@ class HomeController extends ChangeNotifier {
     _lockButton('mic_toggle', const Duration(milliseconds: 450));
     try {
       if (_isMicActive) {
-        await stopMic();
+        await stopMic(resumeWakeWord: true);
         return;
       }
-
-      if (_connectionState != LiveConnectionState.ready) {
-        await connect();
-        if (_connectionState == LiveConnectionState.error) return;
-      }
-
-      await _audioEngine.acquireListeningFocus();
-      final bool started = await _micManager.startStreaming(
-        _liveClient.sendPcmAudioChunk,
-      );
-      if (!started) {
-        _audioEngine.releaseListeningFocus();
-        _errorMessage = 'Permissão de microfone negada.';
-        notifyListeners();
-        return;
-      }
-      _isMicActive = true;
-      _errorMessage = null;
-      notifyListeners();
+      await startMic(fromWakeWord: false);
     } finally {
       _micToggleBusy = false;
     }
   }
 
-  Future<void> stopMic() async {
+  /// Inicia o streaming exclusivo do microfone para a Gemini Live API,
+  /// suspendendo antes o [WakeWordService] para impedir disputa de hardware.
+  Future<bool> startMic({bool fromWakeWord = false}) async {
+    if (_isMicActive) return true;
+
+    if (!fromWakeWord) {
+      await _wakeWordService.suspendForLiveSession();
+    }
+
+    if (_connectionState != LiveConnectionState.ready) {
+      await connect();
+      if (_connectionState == LiveConnectionState.error) {
+        await _resumeWakeWordIfEligible();
+        return false;
+      }
+    }
+
+    await _audioEngine.acquireListeningFocus();
+    final bool started = await _micManager.startStreaming(
+      _liveClient.sendPcmAudioChunk,
+    );
+    if (!started) {
+      _audioEngine.releaseListeningFocus();
+      _errorMessage = 'Permissão de microfone negada.';
+      await _resumeWakeWordIfEligible();
+      notifyListeners();
+      return false;
+    }
+
+    _isMicActive = true;
+    _endMicAfterCurrentTurn = false;
+    _errorMessage = null;
+    _startMicSilenceMonitor();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> stopMic({
+    bool resumeWakeWord = true,
+    String? hudReason,
+  }) async {
+    _stopMicSilenceMonitor();
+    _endMicAfterCurrentTurn = false;
+    _endTurnFallbackTimer?.cancel();
+    _endTurnFallbackTimer = null;
+
     await _micManager.stopStreaming();
     _audioEngine.releaseListeningFocus();
     if (_isMicActive) {
       _isMicActive = false;
-      notifyListeners();
+      if (hudReason != null && hudReason.isNotEmpty) {
+        _setTransientAction(
+          code: 'mic_stopped',
+          title: 'ESCUTA ENCERRADA',
+          detail: hudReason,
+        );
+      } else {
+        notifyListeners();
+      }
     }
+
+    if (resumeWakeWord) {
+      await _resumeWakeWordIfEligible();
+    }
+  }
+
+  void _startMicSilenceMonitor() {
+    _micManager.micLevel.removeListener(_onMicLevelChanged);
+    _micManager.micLevel.addListener(_onMicLevelChanged);
+    _resetMicSilenceTimer();
+  }
+
+  void _stopMicSilenceMonitor() {
+    _micSilenceTimer?.cancel();
+    _micSilenceTimer = null;
+    _micManager.micLevel.removeListener(_onMicLevelChanged);
+  }
+
+  void _onMicLevelChanged() {
+    if (!_isMicActive) return;
+    if (_micManager.micLevel.value >= _micVoiceActivityThreshold) {
+      _resetMicSilenceTimer();
+    }
+  }
+
+  void _resetMicSilenceTimer() {
+    _micSilenceTimer?.cancel();
+    if (!_isMicActive || _micSilenceTimeout <= Duration.zero) return;
+    _micSilenceTimer = Timer(_micSilenceTimeout, _onMicSilenceTimeout);
+  }
+
+  void _onMicSilenceTimeout() {
+    if (!_isMicActive) return;
+    // Se o KITT ainda estiver falando, aguarda mais um ciclo para não cortar a resposta.
+    if (_audioEngine.isSpeaking) {
+      _resetMicSilenceTimer();
+      return;
+    }
+    unawaited(
+      stopMic(
+        resumeWakeWord: true,
+        hudReason: _wakeWordEnabled
+            ? '15s de silêncio — microfone liberado e modo Hands-Free reativado.'
+            : '15s de silêncio — microfone liberado automaticamente.',
+      ),
+    );
   }
 
   void setOperationMode(DriveMode mode, {bool announceToGemini = false}) {
@@ -1015,6 +1260,7 @@ class HomeController extends ChangeNotifier {
 
   Future<void> updatePersona(KittPersonaConfig updated) async {
     _persona = updated;
+    _wakeWordService.setPreferredLanguage(updated.languageCode);
     notifyListeners();
     if (_connectionState == LiveConnectionState.ready ||
         _connectionState == LiveConnectionState.connecting) {
@@ -1440,6 +1686,28 @@ class HomeController extends ChangeNotifier {
         };
         break;
 
+      case 'end_voice_conversation':
+        if (_isMicActive) {
+          _endMicAfterCurrentTurn = true;
+          _endTurnFallbackTimer?.cancel();
+          _endTurnFallbackTimer = Timer(const Duration(seconds: 4), () {
+            if (_endMicAfterCurrentTurn && _isMicActive) {
+              _endMicAfterCurrentTurn = false;
+              unawaited(
+                stopMic(
+                  resumeWakeWord: true,
+                  hudReason: 'Conversa encerrada por voz — Hands-Free pronto.',
+                ),
+              );
+            }
+          });
+        }
+        result = <String, dynamic>{
+          'status': 'ending_session',
+          'wake_word_will_resume': _wakeWordEnabled,
+        };
+        break;
+
       case 'trigger_system_effect':
         final String effect =
             (call.args['effect'] as String? ?? 'p1').toLowerCase();
@@ -1554,6 +1822,9 @@ class HomeController extends ChangeNotifier {
   @override
   void dispose() {
     _autoReconnectTimer?.cancel();
+    _stopMicSilenceMonitor();
+    _endTurnFallbackTimer?.cancel();
+    _wakeWordService.status.removeListener(_onWakeWordStatusChanged);
     _androidAutoBridge.dispose();
     _notificationFilter.dispose();
     _transmissionQueue.clear();
@@ -1567,6 +1838,7 @@ class HomeController extends ChangeNotifier {
     for (final StreamSubscription<dynamic> sub in _subs) {
       sub.cancel();
     }
+    _wakeWordService.dispose();
     _micManager.dispose();
     _audioEngine.dispose();
     _telemetryService.dispose();

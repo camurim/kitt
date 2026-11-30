@@ -4,6 +4,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../config/kitt_persona.dart';
 import '../managers/home_controller.dart';
+import '../managers/wake_word_service.dart';
 import '../models/aux_slot_config.dart';
 import '../models/kitt_state.dart';
 import '../widgets/aux_buttons_bar.dart';
@@ -34,7 +35,6 @@ class _HomePageState extends State<HomePage>
   late final AnimationController _alertPulseController;
   late final PageController _pageController;
   int _currentPage = 0;
-  bool _standbyScannerActive = false;
 
   @override
   void initState() {
@@ -204,12 +204,13 @@ class _HomePageState extends State<HomePage>
                   gadget: _controller.activeGadget!,
                   runId: _controller.gadgetRunId,
                 ),
-              if (_standbyScannerActive)
+              if (_controller.isStandbyScannerActive)
                 KittScannerOverlay(
                   voiceLevelListenable: _controller.voiceLevel,
-                  onWake: () => setState(() => _standbyScannerActive = false),
+                  wakeWordListening: _controller.isWakeWordListening,
+                  onWake: () => _controller.setStandbyScannerActive(false),
                   onWakeWithMic: () {
-                    setState(() => _standbyScannerActive = false);
+                    _controller.setStandbyScannerActive(false);
                     if (!_controller.isMicActive) {
                       _controller.toggleMic();
                     }
@@ -295,6 +296,8 @@ class _HomePageState extends State<HomePage>
             ),
           ),
         ),
+        _buildWakeWordIndicatorButton(),
+        const SizedBox(width: 2),
         IconButton(
           tooltip: 'Dossiês / Database F.L.A.G.',
           onPressed: _openFlagDossiersPage,
@@ -319,7 +322,7 @@ class _HomePageState extends State<HomePage>
         ),
         IconButton(
           tooltip: 'Modo Stand-by / Scanner Frontal',
-          onPressed: () => setState(() => _standbyScannerActive = true),
+          onPressed: () => _controller.setStandbyScannerActive(true),
           icon: const Icon(
             Icons.linear_scale,
             color: Color(0xFFFF2424),
@@ -337,6 +340,69 @@ class _HomePageState extends State<HomePage>
           icon: const Icon(Icons.tune, color: Color(0xFFFF5252), size: 20),
         ),
       ],
+    );
+  }
+
+  Widget _buildWakeWordIndicatorButton() {
+    final WakeWordStatus st = _controller.wakeWordStatus.value;
+    final bool enabled = _controller.wakeWordEnabled;
+    final bool listening = st == WakeWordStatus.standbyListening;
+    final bool suspended = enabled && st == WakeWordStatus.suspendedForLive;
+
+    final Color accent = listening
+        ? const Color(0xFF00E5FF)
+        : suspended
+            ? const Color(0xFFFFCA28)
+            : const Color(0xFF707084);
+    final String tooltip = listening
+        ? 'Hands-Free "KITT": Ouvindo em stand-by (toque para desativar)'
+        : suspended
+            ? 'Hands-Free "KITT": Pausado durante conversa ativa'
+            : 'Ativar escuta por voz Hands-Free ("KITT")';
+
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: const ValueKey<String>('wake_word_indicator_btn'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: _controller.toggleWakeWordEnabled,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: listening
+                ? const Color(0x2200E5FF)
+                : suspended
+                    ? const Color(0x22FFCA28)
+                    : const Color(0x161E1E2A),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: accent.withValues(alpha: enabled ? 0.85 : 0.4),
+              width: 1.0,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                enabled ? Icons.hearing : Icons.hearing_disabled,
+                size: 14,
+                color: accent,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                'KITT',
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.9,
+                  color: accent,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -931,17 +997,18 @@ class _HomePageState extends State<HomePage>
       builder: (BuildContext ctx) {
         return StatefulBuilder(
           builder: (BuildContext ctx, StateSetter setModalState) {
-            return Padding(
-              padding: EdgeInsets.only(
-                left: 20,
-                right: 20,
-                top: 20,
-                bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
+            return SingleChildScrollView(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 20,
+                  right: 20,
+                  top: 20,
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
                   const Text(
                     'PARÂMETROS DA PERSONA KITT',
                     style: TextStyle(
@@ -965,6 +1032,7 @@ class _HomePageState extends State<HomePage>
                     children: <Widget>[
                       Expanded(
                         child: DropdownButtonFormField<String>(
+                          isExpanded: true,
                           value: lang,
                           dropdownColor: const Color(0xFF1C1C24),
                           style: const TextStyle(color: Colors.white),
@@ -991,6 +1059,7 @@ class _HomePageState extends State<HomePage>
                       const SizedBox(width: 12),
                       Expanded(
                         child: DropdownButtonFormField<String>(
+                          isExpanded: true,
                           value: voice,
                           dropdownColor: const Color(0xFF1C1C24),
                           style: const TextStyle(color: Colors.white),
@@ -1025,12 +1094,13 @@ class _HomePageState extends State<HomePage>
                     onChanged: (double v) => setModalState(() => sarcasm = v),
                   ),
                   const SizedBox(height: 6),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF181822),
+                  Material(
+                    color: const Color(0xFF181822),
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFF2D2D3B)),
+                      side: const BorderSide(color: Color(0xFF2D2D3B)),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: SwitchListTile(
                       dense: true,
                       contentPadding: const EdgeInsets.symmetric(
@@ -1063,6 +1133,55 @@ class _HomePageState extends State<HomePage>
                       value: _controller.keepScreenOn,
                       onChanged: (bool v) async {
                         await _controller.setKeepScreenOn(v);
+                        setModalState(() {});
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Material(
+                    color: const Color(0xFF181822),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      side: BorderSide(
+                        color: _controller.wakeWordEnabled
+                            ? const Color(0x8800E5FF)
+                            : const Color(0xFF2D2D3B),
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: SwitchListTile(
+                      key: const ValueKey<String>('wake_word_settings_switch'),
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 2,
+                      ),
+                      activeThumbColor: const Color(0xFF00E5FF),
+                      activeTrackColor: const Color(0x5500E5FF),
+                      secondary: Icon(
+                        _controller.wakeWordEnabled
+                            ? Icons.hearing
+                            : Icons.hearing_disabled,
+                        color: _controller.wakeWordEnabled
+                            ? const Color(0xFF00E5FF)
+                            : Colors.white38,
+                        size: 20,
+                      ),
+                      title: const Text(
+                        'ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        'Escuta silenciosa para "KITT" ou "Ei KITT" sem tocar na tela',
+                        style: TextStyle(color: Colors.white54, fontSize: 11),
+                      ),
+                      value: _controller.wakeWordEnabled,
+                      onChanged: (bool v) async {
+                        await _controller.setWakeWordEnabled(v);
                         setModalState(() {});
                       },
                     ),
@@ -1122,6 +1241,7 @@ class _HomePageState extends State<HomePage>
                     ),
                   ),
                 ],
+                ),
               ),
             );
           },
