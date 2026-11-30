@@ -27,6 +27,7 @@ dependencies:
   file_picker: ^8.1.7
   device_calendar: ^4.3.3
   speech_to_text: ^7.5.0
+  flutter_blue_plus: ^2.3.16
 
 dev_dependencies:
   flutter_test:

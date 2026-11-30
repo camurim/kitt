@@ -14,6 +14,7 @@ import 'package:kitturbo/managers/home_controller.dart';
 import 'package:kitturbo/managers/kitt_backup_service.dart';
 import 'package:kitturbo/managers/mic_stream_manager.dart';
 import 'package:kitturbo/managers/notification_filter_manager.dart';
+import 'package:kitturbo/managers/obd_telemetry_service.dart';
 import 'package:kitturbo/managers/phone_call_manager.dart';
 import 'package:kitturbo/managers/vehicle_telemetry_service.dart';
 import 'package:kitturbo/managers/wake_word_service.dart';
@@ -68,6 +69,7 @@ void main() {
           'send_flag_transmission_reply',
           'scan_environment',
           'call_contact',
+          'run_vehicle_diagnostics',
           'end_voice_conversation',
           'trigger_system_effect',
         ]),
@@ -908,6 +910,185 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     });
   });
+
+  group('ObdTelemetryService (ELM327 Bluetooth OBD-II)', () {
+    test('parses ELM327 Mode 01 PIDs, AT RV voltage and Mode 03 DTC codes', () {
+      // RPM: 41 0C 1A F8 => ((0x1A * 256) + 0xF8) / 4 = 1726 RPM
+      expect(ObdProtocolParser.parseRpm('41 0C 1A F8'), 1726);
+      // Velocidade: 41 0D 5A => 90 km/h
+      expect(ObdProtocolParser.parseSpeedKmh('41 0D 5A'), 90);
+      // Temperatura: 41 05 87 => 135 - 40 = 95 °C
+      expect(ObdProtocolParser.parseCoolantTempC('41 05 87'), 95);
+      // Carga do Motor: 41 04 7F => (127 * 100) / 255 ≈ 49.8%
+      expect(
+        ObdProtocolParser.parseEngineLoadPct('41 04 7F'),
+        closeTo(49.8, 0.2),
+      );
+      // Voltagem: AT RV => 14.2V
+      expect(ObdProtocolParser.parseBatteryVoltage('14.2V'), 14.2);
+      expect(ObdProtocolParser.parseBatteryVoltage('11.5 V'), 11.5);
+
+      // DTCs Modo 03: 43 01 71 03 00 => P0171, P0300
+      expect(
+        ObdProtocolParser.parseDtcCodes('43 01 71 03 00'),
+        <String>['P0171', 'P0300'],
+      );
+      // Sem falhas
+      expect(ObdProtocolParser.parseDtcCodes('NO DATA'), isEmpty);
+      expect(ObdProtocolParser.parseDtcCodes('43 00 00'), isEmpty);
+    });
+
+    test('initializes ELM327, persists MAC, polls PIDs, enforces 60s alert cooldown and serves run_vehicle_diagnostics', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const List<String> mockedChannels = <String>[
+        'xyz.luan/audioplayers.global',
+        'xyz.luan/audioplayers',
+        'com.llfbandit.record/messages',
+        'com.kitt.project/android_auto',
+      ];
+      for (final String ch in mockedChannels) {
+        messenger.setMockMethodCallHandler(MethodChannel(ch), (_) async => null);
+      }
+      addTearDown(() {
+        for (final String ch in mockedChannels) {
+          messenger.setMockMethodCallHandler(MethodChannel(ch), null);
+        }
+      });
+
+      final _FakeObdTransportBackend obdBackend = _FakeObdTransportBackend();
+      final ObdTelemetryService obdSvc = ObdTelemetryService(
+        backend: obdBackend,
+        requestBluetoothPermissions: () async => true,
+        pollInterval: Duration.zero,
+        initStepDelay: Duration.zero,
+        alertCooldown: const Duration(seconds: 60),
+      );
+
+      final List<ObdAlertEvent> alerts = <ObdAlertEvent>[];
+      final sub = obdSvc.alertStream.listen(alerts.add);
+
+      final HomeController ctrl = HomeController(
+        liveClient: _FakeGeminiLiveClient(),
+        micManager: _FakeMicStreamManager(),
+        obdService: obdSvc,
+      );
+
+      const ObdBluetoothDevice adapter = ObdBluetoothDevice(
+        name: 'OBDII ELM327 v1.5',
+        address: '00:1D:A5:68:98:8B',
+      );
+      final bool connected = await ctrl.connectObdDevice(adapter);
+      expect(connected, isTrue);
+      expect(ctrl.isObdConnected, isTrue);
+      expect(obdBackend.sentCommands, containsAllInOrder(<String>['ATZ', 'ATE0', 'ATSP0']));
+
+      // MAC salvo no SharedPreferences para reconexão automática
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(ObdTelemetryService.savedMacPrefKey), adapter.address);
+
+      // Polling alimenta RPM e velocidade reais no HUD do HomeController
+      final DateTime t0 = DateTime(2026, 11, 30, 9, 30, 0);
+      await obdSvc.pollOnce(now: t0);
+      expect(ctrl.rpmValue, 4800); // 41 0C 4B 00 => 4800 RPM (> 4500 dispara alerta)
+      expect(ctrl.displaySpeedKmh, 112); // 41 0D 70 => 112 km/h
+      expect(ctrl.obdSnapshot.coolantTempC, 108); // 41 05 94 => 108°C (> 105 dispara alerta)
+      expect(ctrl.obdSnapshot.batteryVoltage, 11.4); // < 11.8V dispara alerta
+
+      await Future<void>.delayed(Duration.zero);
+      expect(alerts.map((ObdAlertEvent a) => a.code).toSet(), <String>{
+        'high_temp',
+        'low_voltage',
+        'high_rpm',
+      });
+
+      // 30s depois: cooldown de 60s bloqueia alertas repetidos
+      final List<ObdAlertEvent> blocked = obdSvc.evaluateProactiveAlerts(
+        ctrl.obdSnapshot,
+        now: t0.add(const Duration(seconds: 30)),
+      );
+      expect(blocked, isEmpty);
+
+      // 65s depois: cooldown expirado, permite emitir novamente
+      final List<ObdAlertEvent> allowed = obdSvc.evaluateProactiveAlerts(
+        ctrl.obdSnapshot,
+        now: t0.add(const Duration(seconds: 65)),
+      );
+      expect(allowed.length, 3);
+
+      // Ferramenta Gemini Live run_vehicle_diagnostics() lê valores reais + DTCs (Modo 03)
+      final Map<String, dynamic> diagRes = await ctrl.handleToolCallForTest(
+        const GeminiToolCall(
+          id: 'call_diag_1',
+          name: 'run_vehicle_diagnostics',
+          args: <String, dynamic>{},
+        ),
+      );
+      expect(diagRes['status'], 'ok');
+      expect(diagRes['source'], 'obd2_elm327');
+      expect(diagRes['coolant_temp_c'], 108);
+      expect(diagRes['battery_voltage_v'], 11.4);
+      expect(diagRes['dtc_codes'], <String>['P0300']);
+
+      // Ao desconectar OBD-II, volta automaticamente ao fallback (sem dados OBD)
+      await ctrl.disconnectObd();
+      expect(ctrl.isObdConnected, isFalse);
+      expect(ctrl.rpmValue, isNot(4800));
+
+      await sub.cancel();
+      ctrl.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+  });
+}
+
+class _FakeObdTransportBackend implements ObdTransportBackend {
+  bool _connected = false;
+  final List<String> sentCommands = <String>[];
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  Future<List<ObdBluetoothDevice>> getPairedDevices() async =>
+      const <ObdBluetoothDevice>[
+        ObdBluetoothDevice(
+          name: 'OBDII ELM327 v1.5',
+          address: '00:1D:A5:68:98:8B',
+        ),
+      ];
+
+  @override
+  Future<bool> connect(ObdBluetoothDevice device) async {
+    _connected = true;
+    return true;
+  }
+
+  @override
+  Future<String> sendCommand(
+    String command, {
+    Duration timeout = const Duration(milliseconds: 2000),
+  }) async {
+    sentCommands.add(command);
+    return switch (command) {
+      'ATZ' => 'ELM327 v1.5',
+      'ATE0' || 'ATL0' || 'ATSP0' => 'OK',
+      '010C' => '41 0C 4B 00', // 4800 RPM
+      '010D' => '41 0D 70', // 112 km/h
+      '0105' => '41 05 94', // 148 - 40 = 108 °C
+      '0104' => '41 04 99', // ~60% carga
+      'AT RV' => '11.4V',
+      '03' => '43 03 00', // P0300
+      _ => 'NO DATA',
+    };
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _connected = false;
+  }
 }
 
 class _FakeSpeechBackend implements SpeechRecognizerBackend {

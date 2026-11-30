@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:geolocator/geolocator.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 
+import 'obd_telemetry_service.dart';
+
 /// Evento gerado quando uma manobra brusca ultrapassa o limiar de aceleração linear.
 class ManeuverEvent {
   const ManeuverEvent({
@@ -48,6 +50,8 @@ class VehicleTelemetryService {
 
   StreamSubscription<UserAccelerometerEvent>? _accelSub;
   StreamSubscription<Position>? _gpsSub;
+  StreamSubscription<ObdTelemetrySnapshot>? _obdSub;
+  ObdTelemetryService? _obdService;
 
   double _speedKmh = 0.0;
   bool _hasGpsLock = false;
@@ -66,6 +70,44 @@ class VehicleTelemetryService {
   double get currentGForce => _currentGForce;
   bool get autoCommentsEnabled => _autoCommentsEnabled;
   bool get isRunning => _running;
+
+  /// Dados reais vindos do scanner OBD-II (ELM327) quando online.
+  bool get isObdConnected => _obdService?.isConnected ?? false;
+  ObdTelemetrySnapshot get obdSnapshot =>
+      _obdService?.latestSnapshot ?? const ObdTelemetrySnapshot();
+  int? get obdRpm => isObdConnected ? obdSnapshot.rpm : null;
+  double? get obdRpmNormalized =>
+      obdRpm != null ? (obdRpm! / 8000.0).clamp(0.0, 1.0) : null;
+  int? get obdSpeedKmh => isObdConnected ? obdSnapshot.speedKmh : null;
+  int? get coolantTempC => isObdConnected ? obdSnapshot.coolantTempC : null;
+  double? get engineLoadPct =>
+      isObdConnected ? obdSnapshot.engineLoadPct : null;
+  double? get batteryVoltage =>
+      isObdConnected ? obdSnapshot.batteryVoltage : null;
+
+  /// Velocidade efetiva priorizando OBD-II real e caindo para GPS quando offline.
+  double get effectiveSpeedKmh =>
+      obdSpeedKmh != null ? obdSpeedKmh!.toDouble() : _speedKmh;
+
+  /// Vincula um [ObdTelemetryService] para alimentar RPM e velocidade reais no HUD
+  /// com fallback automático para GPS/sensores quando o scanner desconectar.
+  void attachObdService(ObdTelemetryService obdService) {
+    _obdSub?.cancel();
+    _obdService?.connectionState.removeListener(_onObdStateChanged);
+    _obdService = obdService;
+    _obdService!.connectionState.addListener(_onObdStateChanged);
+    _obdSub = obdService.telemetryStream.listen((_) {
+      if (!_updateController.isClosed) {
+        _updateController.add(null);
+      }
+    });
+  }
+
+  void _onObdStateChanged() {
+    if (!_updateController.isClosed) {
+      _updateController.add(null);
+    }
+  }
 
   Stream<ManeuverEvent> get maneuverReactions => _maneuverController.stream;
   Stream<void> get telemetryUpdates => _updateController.stream;
@@ -219,6 +261,9 @@ class VehicleTelemetryService {
 
   Future<void> dispose() async {
     await stop();
+    await _obdSub?.cancel();
+    _obdSub = null;
+    _obdService?.connectionState.removeListener(_onObdStateChanged);
     await _maneuverController.close();
     await _updateController.close();
   }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import net.carlosamorim.kitturbo.notifications.KittNotificationBridge
+import net.carlosamorim.kitturbo.obd.KittObdBluetoothBridge
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -27,6 +28,7 @@ object KittEngineManager {
         if (existing != null) {
             KittAutoBridge.attach(existing.dartExecutor.binaryMessenger)
             KittNotificationBridge.attach(context.applicationContext, existing.dartExecutor.binaryMessenger)
+            KittObdBluetoothBridge.attach(context.applicationContext, existing.dartExecutor.binaryMessenger)
             return existing
         }
 
@@ -34,6 +36,7 @@ object KittEngineManager {
         val engine = FlutterEngine(appContext)
         KittAutoBridge.attach(engine.dartExecutor.binaryMessenger)
         KittNotificationBridge.attach(appContext, engine.dartExecutor.binaryMessenger)
+        KittObdBluetoothBridge.attach(appContext, engine.dartExecutor.binaryMessenger)
         engine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault()
         )

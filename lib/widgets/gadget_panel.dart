@@ -13,20 +13,24 @@ class GadgetPanel extends StatelessWidget {
     required this.rpmNormalized,
     required this.rpmValue,
     required this.speedKmh,
+    this.isObdLive = false,
     this.isGpsLive = false,
     this.currentGForce = 0.0,
     this.telemetryEnabled = true,
     this.onToggleTelemetry,
+    this.onOpenObdDashboard,
   });
 
   final GadgetType? activeGadget;
   final double rpmNormalized;
   final int rpmValue;
   final int speedKmh;
+  final bool isObdLive;
   final bool isGpsLive;
   final double currentGForce;
   final bool telemetryEnabled;
   final VoidCallback? onToggleTelemetry;
+  final VoidCallback? onOpenObdDashboard;
 
   @override
   Widget build(BuildContext context) {
@@ -82,7 +86,32 @@ class GadgetPanel extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                if (isGpsLive)
+                if (isObdLive)
+                  GestureDetector(
+                    onTap: onOpenObdDashboard,
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x2800E5FF),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: const Color(0xFF00E5FF)),
+                      ),
+                      child: const Text(
+                        'OBD',
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          color: Color(0xFF00E5FF),
+                          fontSize: 8.5,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                    ),
+                  )
+                else if (isGpsLive)
                   Container(
                     margin: const EdgeInsets.only(right: 6),
                     padding: const EdgeInsets.symmetric(
@@ -104,16 +133,19 @@ class GadgetPanel extends StatelessWidget {
                       ),
                     ),
                   ),
-                Text(
-                  '${speedKmh.toString().padLeft(3, '0')} KM/H',
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    color: isBoosting
-                        ? const Color(0xFFFFEA00)
-                        : const Color(0xFF69F0AE),
-                    fontWeight: FontWeight.w900,
-                    fontSize: 12,
-                    letterSpacing: 1.3,
+                GestureDetector(
+                  onTap: onOpenObdDashboard,
+                  child: Text(
+                    '${speedKmh.toString().padLeft(3, '0')} KM/H',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      color: isBoosting
+                          ? const Color(0xFFFFEA00)
+                          : const Color(0xFF69F0AE),
+                      fontWeight: FontWeight.w900,
+                      fontSize: 12,
+                      letterSpacing: 1.3,
+                    ),
                   ),
                 ),
               ],

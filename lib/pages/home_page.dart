@@ -20,6 +20,7 @@ import 'aux_slot_config_page.dart';
 import 'comms_filter_page.dart';
 import 'flag_dossier_page.dart';
 import 'flag_missions_page.dart';
+import 'obd_telemetry_page.dart';
 
 /// Painel principal do KITT (retrato e paisagem) integrado à Gemini Live API.
 class HomePage extends StatefulWidget {
@@ -181,11 +182,13 @@ class _HomePageState extends State<HomePage>
                         rpmNormalized: _controller.rpmNormalized,
                         rpmValue: _controller.rpmValue,
                         speedKmh: _controller.displaySpeedKmh,
+                        isObdLive: _controller.isObdConnected,
                         isGpsLive: _controller.isGpsLive,
                         currentGForce: _controller.currentGForce,
                         telemetryEnabled:
                             _controller.telemetryAutoCommentsEnabled,
                         onToggleTelemetry: _controller.toggleTelemetrySensors,
+                        onOpenObdDashboard: _openObdTelemetryPage,
                       ),
                       const SizedBox(height: 8),
                       AuxButtonsBar(
@@ -930,6 +933,27 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  Future<void> _openObdTelemetryPage() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ObdTelemetryPage(
+          listenable: _controller,
+          getConnectionState: () => _controller.obdConnectionState,
+          getSnapshot: () => _controller.obdSnapshot,
+          getSavedDeviceName: () => _controller.obdSavedDeviceName,
+          getSavedDeviceMac: () => _controller.obdSavedDeviceMac,
+          getAutoReconnect: () => _controller.obdAutoReconnectEnabled,
+          getLastError: () => _controller.obdLastError,
+          onListPairedDevices: _controller.listObdPairedDevices,
+          onConnectDevice: _controller.connectObdDevice,
+          onDisconnect: _controller.disconnectObd,
+          onToggleAutoReconnect: _controller.setObdAutoReconnect,
+          onRunDiagnostics: _controller.runVehicleDiagnostics,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openDialerModal() async {
     await showKittDialerModal(
       context: context,
@@ -1216,6 +1240,23 @@ class _HomePageState extends State<HomePage>
                       },
                       icon: const Icon(Icons.event_note_outlined, size: 18),
                       label: const Text('MISSÕES / CALENDÁRIO F.L.A.G.'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey<String>('settings_obd_link_btn'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF69F0AE),
+                        side: const BorderSide(color: Color(0xAA00E676)),
+                      ),
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _openObdTelemetryPage();
+                      },
+                      icon: const Icon(Icons.bluetooth_connected, size: 18),
+                      label: const Text('LINK DE TELEMETRIA / OBD-II'),
                     ),
                   ),
                   const SizedBox(height: 10),

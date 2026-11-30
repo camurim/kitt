@@ -18,6 +18,7 @@ import 'gemini_live_client.dart';
 import 'kitt_backup_service.dart';
 import 'mic_stream_manager.dart';
 import 'notification_filter_manager.dart';
+import 'obd_telemetry_service.dart';
 import 'phone_call_manager.dart';
 import 'vehicle_telemetry_service.dart';
 import 'wake_word_service.dart';
@@ -58,6 +59,7 @@ class HomeController extends ChangeNotifier {
     FlagMissionService? flagMissionService,
     KittBackupService? backupService,
     WakeWordService? wakeWordService,
+    ObdTelemetryService? obdService,
     Duration micSilenceTimeout = const Duration(seconds: 15),
     KittPersonaConfig initialPersona = const KittPersonaConfig(),
   })  : _liveClient = liveClient ?? GeminiLiveClient(),
@@ -74,12 +76,14 @@ class HomeController extends ChangeNotifier {
         _backupService = backupService ??
             KittBackupService(dossierService: flagDossierService),
         _wakeWordService = wakeWordService ?? WakeWordService(),
+        _obdService = obdService ?? ObdTelemetryService(),
         _micSilenceTimeout = micSilenceTimeout,
         _persona = initialPersona {
     _transmissionQueue = FlagTransmissionQueue(
       isBusySpeaking: () => _audioEngine.isSpeaking,
       onDeliver: _deliverFlagTransmission,
     );
+    _telemetryService.attachObdService(_obdService);
     _wakeWordService.setPreferredLanguage(_persona.languageCode);
     _bindStreams();
     _androidAutoBridge.attach(onCommand: handleAndroidAutoCommand);
@@ -97,6 +101,7 @@ class HomeController extends ChangeNotifier {
   final FlagMissionService _missionService;
   final KittBackupService _backupService;
   final WakeWordService _wakeWordService;
+  final ObdTelemetryService _obdService;
   final Duration _micSilenceTimeout;
   Timer? _missionProximityTimer;
   bool _initialBriefingDoneThisSession = false;
@@ -202,12 +207,28 @@ class HomeController extends ChangeNotifier {
     if (at == null) return false;
     return DateTime.now().difference(at) < _manualEchoSuppressionWindow;
   }
-  double get rpmNormalized => _rpmNormalized;
-  int get rpmValue => (_rpmNormalized * 10000).round();
+  double get rpmNormalized {
+    if (_activeGadget == GadgetType.turboBoost) {
+      return _rpmNormalized;
+    }
+    return _telemetryService.obdRpmNormalized ?? _rpmNormalized;
+  }
+
+  int get rpmValue {
+    if (_activeGadget == GadgetType.turboBoost) {
+      return (_rpmNormalized * 10000).round();
+    }
+    return _telemetryService.obdRpm ?? (_rpmNormalized * 10000).round();
+  }
+
   int get speedMph => _speedMph;
+
   int get displaySpeedKmh {
     if (_activeGadget == GadgetType.turboBoost) {
       return (_speedMph * 1.609).round();
+    }
+    if (_telemetryService.obdSpeedKmh != null) {
+      return _telemetryService.obdSpeedKmh!;
     }
     if (_telemetryService.hasGpsLock) {
       return _telemetryService.speedKmh.round();
@@ -215,6 +236,13 @@ class HomeController extends ChangeNotifier {
     return (_speedMph * 1.609).round();
   }
 
+  bool get isObdConnected => _obdService.isConnected;
+  ObdConnectionState get obdConnectionState => _obdService.connectionState.value;
+  ObdTelemetrySnapshot get obdSnapshot => _obdService.latestSnapshot;
+  String? get obdSavedDeviceName => _obdService.savedDeviceName;
+  String? get obdSavedDeviceMac => _obdService.savedDeviceMac;
+  bool get obdAutoReconnectEnabled => _obdService.autoReconnectEnabled;
+  String? get obdLastError => _obdService.lastError;
   bool get isGpsLive => _telemetryService.hasGpsLock;
   double get currentGForce => _telemetryService.currentGForce;
   bool get telemetryAutoCommentsEnabled =>
@@ -305,6 +333,11 @@ class HomeController extends ChangeNotifier {
     _wakeWordService.status.addListener(_onWakeWordStatusChanged);
 
     _subs.add(
+      _obdService.alertStream.listen(_handleObdProactiveAlert),
+    );
+    _obdService.connectionState.addListener(_onObdConnectionChanged);
+
+    _subs.add(
       _telemetryService.telemetryUpdates.listen((_) => notifyListeners()),
     );
 
@@ -377,6 +410,93 @@ class HomeController extends ChangeNotifier {
     }
   }
 
+  void _onObdConnectionChanged() {
+    notifyListeners();
+  }
+
+  void _handleObdProactiveAlert(ObdAlertEvent event) {
+    HapticFeedback.heavyImpact();
+    _audioEngine.playCommsBeepSfx();
+    _setTransientAction(
+      code: 'obd_alert_${event.code}',
+      title: 'OBD-II // ${event.title}',
+      detail: event.detail,
+    );
+    if (_telemetryService.autoCommentsEnabled &&
+        _connectionState == LiveConnectionState.ready) {
+      _liveClient.sendTextMessage(event.toGeminiSystemEvent());
+    }
+  }
+
+  Future<List<ObdBluetoothDevice>> listObdPairedDevices() =>
+      _obdService.listPairedDevices();
+
+  Future<bool> connectObdDevice(ObdBluetoothDevice device) async {
+    final bool ok = await _obdService.connectToDevice(device);
+    if (ok) {
+      HapticFeedback.mediumImpact();
+      _audioEngine.playCommsBeepSfx();
+      _setTransientAction(
+        code: 'obd_connected',
+        title: 'LINK OBD-II ONLINE',
+        detail: 'Conectado ao scanner ${device.name} (${device.address}).',
+      );
+    }
+    notifyListeners();
+    return ok;
+  }
+
+  Future<void> disconnectObd() async {
+    await _obdService.disconnect();
+    _setTransientAction(
+      code: 'obd_disconnected',
+      title: 'LINK OBD-II DESCONECTADO',
+      detail: 'Fallback automático para GPS/sensores internos ativado.',
+    );
+    notifyListeners();
+  }
+
+  Future<void> setObdAutoReconnect(bool enabled) async {
+    await _obdService.setAutoReconnectEnabled(enabled);
+    notifyListeners();
+  }
+
+  Future<ObdDiagnosticReport> runVehicleDiagnostics({
+    bool announceToGemini = true,
+  }) async {
+    final ObdDiagnosticReport report = await _obdService.runDiagnostics(
+      fallbackSpeedKmh: displaySpeedKmh,
+      hasGpsLock: isGpsLive,
+    );
+
+    HapticFeedback.mediumImpact();
+    _audioEngine.playCommsBeepSfx();
+    final String summary = report.obdConnected
+        ? (report.dtcCodes.isEmpty
+            ? 'ECU OK • ${report.snapshot.coolantTempC ?? "--"}°C • '
+                '${report.snapshot.batteryVoltage?.toStringAsFixed(1) ?? "--"}V • 0 falhas'
+            : '${report.dtcCodes.length} falha(s) DTC: ${report.dtcCodes.join(", ")}')
+        : 'OBD-II offline — operando em fallback ${report.hasGpsLock ? "GPS" : "simulado"}.';
+
+    _setTransientAction(
+      code: 'obd_diagnostics',
+      title: 'DIAGNÓSTICO DE FALHAS // ECU',
+      detail: summary,
+    );
+
+    if (announceToGemini && _connectionState == LiveConnectionState.ready) {
+      _recordManualAction('run_vehicle_diagnostics');
+      _liveClient.sendTextMessage(
+        '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+        'O motorista executou o diagnóstico OBD-II completo (${report.toToolResponse()}). '
+        'Relate os valores reais e o status de falhas em voz alta no personagem do KITT.',
+      );
+    }
+
+    notifyListeners();
+    return report;
+  }
+
   Future<void> toggleTelemetrySensors() async {
     final bool next = !_telemetryService.autoCommentsEnabled;
     _telemetryService.setAutoCommentsEnabled(next);
@@ -413,6 +533,7 @@ class HomeController extends ChangeNotifier {
     notifyListeners();
     await _audioEngine.init();
     await _telemetryService.start();
+    await _obdService.init();
     await connect();
     await _loadWakeWordPref();
   }
@@ -771,6 +892,7 @@ class HomeController extends ChangeNotifier {
       _auxSlots = await _auxAppsManager.loadSlots();
       await _loadKeepScreenOnPref();
       await _loadWakeWordPref();
+      await _obdService.init(attemptAutoConnect: false);
       await _missionService.init();
       await _notificationFilter.init();
     }
@@ -1686,6 +1808,13 @@ class HomeController extends ChangeNotifier {
         };
         break;
 
+      case 'run_vehicle_diagnostics':
+        final ObdDiagnosticReport diag = await runVehicleDiagnostics(
+          announceToGemini: false,
+        );
+        result = diag.toToolResponse();
+        break;
+
       case 'end_voice_conversation':
         if (_isMicActive) {
           _endMicAfterCurrentTurn = true;
@@ -1825,6 +1954,7 @@ class HomeController extends ChangeNotifier {
     _stopMicSilenceMonitor();
     _endTurnFallbackTimer?.cancel();
     _wakeWordService.status.removeListener(_onWakeWordStatusChanged);
+    _obdService.connectionState.removeListener(_onObdConnectionChanged);
     _androidAutoBridge.dispose();
     _notificationFilter.dispose();
     _transmissionQueue.clear();
@@ -1839,6 +1969,7 @@ class HomeController extends ChangeNotifier {
       sub.cancel();
     }
     _wakeWordService.dispose();
+    _obdService.dispose();
     _micManager.dispose();
     _audioEngine.dispose();
     _telemetryService.dispose();

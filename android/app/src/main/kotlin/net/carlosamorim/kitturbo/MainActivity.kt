@@ -20,6 +20,7 @@ import net.carlosamorim.kitturbo.auto.KittAutoBridge
 import net.carlosamorim.kitturbo.auto.KittAutoForegroundService
 import net.carlosamorim.kitturbo.auto.KittEngineManager
 import net.carlosamorim.kitturbo.notifications.KittNotificationBridge
+import net.carlosamorim.kitturbo.obd.KittObdBluetoothBridge
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 
@@ -91,6 +92,7 @@ class MainActivity : FlutterActivity() {
 
         KittAutoBridge.attach(flutterEngine.dartExecutor.binaryMessenger)
         KittNotificationBridge.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        KittObdBluetoothBridge.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, auxAppsChannel)
             .setMethodCallHandler { call, result ->

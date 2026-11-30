@@ -3,11 +3,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kitturbo/main.dart';
 import 'package:kitturbo/managers/aux_apps_manager.dart';
 import 'package:kitturbo/managers/home_controller.dart';
+import 'package:kitturbo/managers/obd_telemetry_service.dart';
 import 'package:kitturbo/models/aux_slot_config.dart';
 import 'package:kitturbo/models/kitt_state.dart';
 import 'package:kitturbo/pages/comms_filter_page.dart';
 import 'package:kitturbo/pages/flag_dossier_page.dart';
 import 'package:kitturbo/pages/home_page.dart';
+import 'package:kitturbo/pages/obd_telemetry_page.dart';
 import 'package:kitturbo/widgets/aux_buttons_bar.dart';
 import 'package:kitturbo/widgets/gadget_overlay.dart';
 import 'package:kitturbo/widgets/gadget_panel.dart';
@@ -338,12 +340,13 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text(GadgetType.microJam.hudAlert), findsOneWidget);
 
-    // Abre as configurações e valida a chave ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")
+    // Abre as configurações e valida a chave ATIVAÇÃO POR VOZ (HANDS-FREE "KITT") e LINK DE TELEMETRIA / OBD-II
     await tester.tap(find.byTooltip('Configurar Persona do KITT'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")'), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('wake_word_settings_switch')), findsOneWidget);
+    expect(find.text('LINK DE TELEMETRIA / OBD-II'), findsOneWidget);
     Navigator.of(tester.element(find.text('ATIVAÇÃO POR VOZ (HANDS-FREE "KITT")'))).pop();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
@@ -468,5 +471,82 @@ void main() {
     await tester.tap(find.byKey(const ValueKey<String>('dossier_save_sync_btn')));
     await tester.pumpAndSettle();
     expect(savedRaw, isNotNull);
+  });
+
+  testWidgets('ObdTelemetryPage renders retro HUD gauges, paired devices and executes DTC diagnostics', (
+    WidgetTester tester,
+  ) async {
+    bool diagnosticsCalled = false;
+    bool? autoReconnectToggled;
+    final ChangeNotifier notifier = ChangeNotifier();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ObdTelemetryPage(
+          listenable: notifier,
+          getConnectionState: () => ObdConnectionState.connected,
+          getSnapshot: () => const ObdTelemetrySnapshot(
+            rpm: 2450,
+            speedKmh: 82,
+            coolantTempC: 91,
+            engineLoadPct: 42.0,
+            batteryVoltage: 14.1,
+          ),
+          getSavedDeviceName: () => 'OBDII ELM327',
+          getSavedDeviceMac: () => '00:1D:A5:68:98:8B',
+          getAutoReconnect: () => true,
+          getLastError: () => null,
+          onListPairedDevices: () async => const <ObdBluetoothDevice>[
+            ObdBluetoothDevice(
+              name: 'OBDII ELM327',
+              address: '00:1D:A5:68:98:8B',
+            ),
+          ],
+          onConnectDevice: (_) async => true,
+          onDisconnect: () async {},
+          onToggleAutoReconnect: (bool v) async => autoReconnectToggled = v,
+          onRunDiagnostics: () async {
+            diagnosticsCalled = true;
+            return ObdDiagnosticReport(
+              obdConnected: true,
+              deviceName: 'OBDII ELM327',
+              snapshot: const ObdTelemetrySnapshot(
+                rpm: 2450,
+                speedKmh: 82,
+                coolantTempC: 91,
+                engineLoadPct: 42.0,
+                batteryVoltage: 14.1,
+                dtcCodes: <String>['P0171'],
+              ),
+              dtcCodes: const <String>['P0171'],
+              fallbackSpeedKmh: 82,
+              hasGpsLock: true,
+              timestamp: DateTime(2026, 11, 30, 9, 30),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('LINK DE TELEMETRIA / OBD-II'), findsOneWidget);
+    expect(find.text('TEMPERATURA DO MOTOR'), findsOneWidget);
+    expect(find.text('91 °C'), findsOneWidget);
+    expect(find.text('VOLTAGEM DA BATERIA'), findsOneWidget);
+    expect(find.text('14.1 V'), findsOneWidget);
+    expect(find.text('CARGA DO MOTOR'), findsOneWidget);
+    expect(find.text('42 %'), findsOneWidget);
+    expect(find.text('OBDII ELM327'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey<String>('obd_run_diagnostics_btn')));
+    await tester.pumpAndSettle();
+    expect(diagnosticsCalled, isTrue);
+    expect(find.text('P0171'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey<String>('obd_auto_reconnect_switch')));
+    await tester.pumpAndSettle();
+    expect(autoReconnectToggled, isFalse);
+
+    notifier.dispose();
   });
 }
