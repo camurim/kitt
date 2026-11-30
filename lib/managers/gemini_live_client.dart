@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../config/kitt_persona.dart';
@@ -48,7 +50,18 @@ class GeminiLiveClient {
   bool _manualDisconnect = false;
   bool _isConnecting = false;
   bool _disposed = false;
+  bool _isReady = false;
   int _reconnectAttempts = 0;
+
+  // Proteção contra erro 1007 (CONTENT_TYPE_AUDIO) no modelo native-audio:
+  // 1. Evita frames `turnComplete: false` pendentes que colidem com `realtimeInput`.
+  // 2. Suprime brevemente chunks PCM ao enviar `clientContent`.
+  // 3. Serializa turnos de texto encadeados aguardando `turnComplete`.
+  final List<String> _pendingSilentContexts = <String>[];
+  final Queue<String> _pendingTextTurns = Queue<String>();
+  bool _awaitingTextTurnComplete = false;
+  Timer? _textTurnSafetyTimer;
+  DateTime? _suppressAudioUntil;
 
   final StreamController<Uint8List> _audioController =
       StreamController<Uint8List>.broadcast();
@@ -71,6 +84,7 @@ class GeminiLiveClient {
   Stream<void> get turnCompleted => _turnCompleteController.stream;
 
   bool get isConnected => _channel != null;
+  bool get isReady => _isReady;
   bool get autoReconnectEnabled => _autoReconnectEnabled;
 
   /// Ativa ou pausa a reconexão automática (ex.: pausar quando o app vai para
@@ -162,6 +176,8 @@ class GeminiLiveClient {
       _subscription = channel.stream.listen(
         _handleIncomingMessage,
         onError: (Object err) {
+          _isReady = false;
+          _resetTurnQueues();
           final String msg = _sanitizeError(err);
           _stateController.add(LiveConnectionState.error);
           _errorController.add('Erro WebSocket Gemini Live: $msg');
@@ -170,6 +186,8 @@ class GeminiLiveClient {
           }
         },
         onDone: () {
+          _isReady = false;
+          _resetTurnQueues();
           final int? code = _channel?.closeCode;
           final String? reason = _channel?.closeReason;
           _channel = null;
@@ -223,6 +241,7 @@ class GeminiLiveClient {
             },
           },
         },
+        'outputAudioTranscription': <String, dynamic>{},
         'systemInstruction': <String, dynamic>{
           'parts': <Map<String, dynamic>>[
             <String, dynamic>{
@@ -290,8 +309,14 @@ class GeminiLiveClient {
   }
 
   /// Envia um chunk PCM 16-bit mono 16 kHz capturado do microfone.
+  /// Ignora chunks antes do `setupComplete` ou durante a breve janela de envio
+  /// de `clientContent` para evitar conflito 1007 (`CONTENT_TYPE_AUDIO`).
   void sendPcmAudioChunk(Uint8List pcm16kBytes) {
-    if (_channel == null || pcm16kBytes.isEmpty) return;
+    if (_channel == null || !_isReady || pcm16kBytes.isEmpty) return;
+    if (_suppressAudioUntil != null &&
+        DateTime.now().isBefore(_suppressAudioUntil!)) {
+      return;
+    }
     _sendJson(<String, dynamic>{
       'realtimeInput': <String, dynamic>{
         'mediaChunks': <Map<String, dynamic>>[
@@ -304,29 +329,99 @@ class GeminiLiveClient {
     });
   }
 
-  /// Envia um turno de texto (útil para testes sem microfone ou botões rápidos).
+  /// Envia um turno de texto completo (`turnComplete: true`), serializando
+  /// ações encadeadas e mesclando contextos silenciosos acumulados para não
+  /// deixar turnos abertos (`turnComplete: false`) que causam erro 1007 no
+  /// modelo `gemini-2.5-flash-native-audio`.
   void sendTextMessage(String text, {bool turnComplete = true}) {
-    if (_channel == null || text.trim().isEmpty) return;
+    final String trimmed = text.trim();
+    if (_channel == null || !_isReady || trimmed.isEmpty) return;
+
+    if (!turnComplete) {
+      sendSilentContext(trimmed);
+      return;
+    }
+
+    if (_awaitingTextTurnComplete) {
+      // Limita fila para evitar acúmulo excessivo em cliques rápidos
+      if (_pendingTextTurns.length >= 4) {
+        _pendingTextTurns.removeFirst();
+      }
+      _pendingTextTurns.addLast(trimmed);
+      return;
+    }
+
+    _transmitCompleteTextTurn(trimmed);
+  }
+
+  /// Acumula contexto silencioso para ser anexado atomicamente ao próximo turno
+  /// de texto completo, evitando frames `turnComplete: false` isolados que
+  /// conflitam com áudio em tempo real (`CONTENT_TYPE_AUDIO`).
+  void sendSilentContext(String contextInstruction) {
+    final String trimmed = contextInstruction.trim();
+    if (trimmed.isEmpty) return;
+    // Mantém apenas os 3 contextos mais recentes para não inflar o próximo turno
+    if (_pendingSilentContexts.length >= 3) {
+      _pendingSilentContexts.removeAt(0);
+    }
+    _pendingSilentContexts.add(trimmed);
+  }
+
+  void _transmitCompleteTextTurn(String text) {
+    if (_channel == null || !_isReady) return;
+    final String combined = _consumeWithSilentContexts(text);
+    _awaitingTextTurnComplete = true;
+    // Pausa brevemente o envio de chunks PCM enquanto o frame clientContent entra no servidor
+    _suppressAudioUntil = DateTime.now().add(const Duration(milliseconds: 450));
+    _textTurnSafetyTimer?.cancel();
+    _textTurnSafetyTimer = Timer(const Duration(seconds: 6), _drainNextTextTurn);
+
     _sendJson(<String, dynamic>{
       'clientContent': <String, dynamic>{
         'turns': <Map<String, dynamic>>[
           <String, dynamic>{
             'role': 'user',
             'parts': <Map<String, dynamic>>[
-              <String, dynamic>{'text': text},
+              <String, dynamic>{'text': combined},
             ],
           },
         ],
-        'turnComplete': turnComplete,
+        'turnComplete': true,
       },
     });
   }
 
-  /// Injeta contexto silencioso na sessão ativa da Gemini Live API (`turnComplete: false`)
-  /// para ajustar o tom/comportamento do KITT sem disparar uma resposta imediata.
-  void sendSilentContext(String contextInstruction) {
-    sendTextMessage(contextInstruction, turnComplete: false);
+  String _consumeWithSilentContexts(String text) {
+    if (_pendingSilentContexts.isEmpty) return text;
+    final String prefix = _pendingSilentContexts.join('\n');
+    _pendingSilentContexts.clear();
+    return '$prefix\n$text';
   }
+
+  void _drainNextTextTurn() {
+    _textTurnSafetyTimer?.cancel();
+    _textTurnSafetyTimer = null;
+    _awaitingTextTurnComplete = false;
+    if (_channel != null && _isReady && _pendingTextTurns.isNotEmpty) {
+      final String next = _pendingTextTurns.removeFirst();
+      _transmitCompleteTextTurn(next);
+    }
+  }
+
+  void _resetTurnQueues() {
+    _textTurnSafetyTimer?.cancel();
+    _textTurnSafetyTimer = null;
+    _awaitingTextTurnComplete = false;
+    _suppressAudioUntil = null;
+    _pendingTextTurns.clear();
+  }
+
+  @visibleForTesting
+  String consumeSilentContextsForTest(String text) =>
+      _consumeWithSilentContexts(text);
+
+  @visibleForTesting
+  void handleIncomingMessageForTest(dynamic raw) => _handleIncomingMessage(raw);
 
   /// Devolve o resultado de uma chamada de função para o Gemini continuar a fala.
   void sendToolResponse({
@@ -334,7 +429,8 @@ class GeminiLiveClient {
     required String name,
     required Map<String, dynamic> response,
   }) {
-    if (_channel == null) return;
+    if (_channel == null || !_isReady) return;
+    _suppressAudioUntil = DateTime.now().add(const Duration(milliseconds: 300));
     _sendJson(<String, dynamic>{
       'toolResponse': <String, dynamic>{
         'functionResponses': <Map<String, dynamic>>[
@@ -365,6 +461,7 @@ class GeminiLiveClient {
 
       if (json.containsKey('setupComplete')) {
         _reconnectAttempts = 0;
+        _isReady = true;
         _stateController.add(LiveConnectionState.ready);
         return;
       }
@@ -391,16 +488,29 @@ class GeminiLiveClient {
       if (serverContent != null) {
         if (serverContent['turnComplete'] == true ||
             serverContent['interrupted'] == true) {
+          _drainNextTextTurn();
           if (!_turnCompleteController.isClosed) {
             _turnCompleteController.add(null);
           }
         }
+
+        // Transcrição oficial da fala (outputAudioTranscription), sem pensamentos internos
+        final Map<String, dynamic>? outputTranscription =
+            serverContent['outputTranscription'] as Map<String, dynamic>?;
+        final String? spokenTranscript = outputTranscription?['text'] as String?;
+        if (spokenTranscript != null && spokenTranscript.trim().isNotEmpty) {
+          _transcriptController.add(spokenTranscript.trim());
+        }
+
         final Map<String, dynamic>? modelTurn =
             serverContent['modelTurn'] as Map<String, dynamic>?;
         final List<dynamic>? parts = modelTurn?['parts'] as List<dynamic>?;
         if (parts != null) {
           for (final dynamic part in parts) {
             if (part is! Map<String, dynamic>) continue;
+
+            // Ignora partes de raciocínio interno (`thought: true`) para não vazar inglês no HUD
+            if (part['thought'] == true) continue;
 
             final String? partText = part['text'] as String?;
             if (partText != null && partText.trim().isNotEmpty) {
@@ -447,6 +557,8 @@ class GeminiLiveClient {
   }
 
   Future<void> _closeCurrentSocket({required bool notifyDisconnected}) async {
+    _isReady = false;
+    _resetTurnQueues();
     await _subscription?.cancel();
     _subscription = null;
     await _channel?.sink.close();

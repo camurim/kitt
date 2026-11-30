@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kitturbo/config/kitt_persona.dart';
 import 'package:kitturbo/managers/android_auto_bridge_service.dart';
@@ -9,6 +10,7 @@ import 'package:kitturbo/managers/aux_apps_manager.dart';
 import 'package:kitturbo/managers/flag_dossier_service.dart';
 import 'package:kitturbo/managers/flag_mission_service.dart';
 import 'package:kitturbo/managers/gemini_live_client.dart';
+import 'package:kitturbo/managers/home_controller.dart';
 import 'package:kitturbo/managers/kitt_backup_service.dart';
 import 'package:kitturbo/managers/notification_filter_manager.dart';
 import 'package:kitturbo/managers/phone_call_manager.dart';
@@ -660,6 +662,95 @@ void main() {
       expect(dtCtx, contains('Sexta-feira'));
       expect(dtCtx, contains('27/11/2026'));
       expect(dtCtx, contains('2026-11-27T07:51:00'));
+    });
+  });
+
+  group('HomeController anti-repeat & tool-call echo suppression', () {
+    test('suppresses Gemini toolCall echo after manual dashboard button press and deduplicates call IDs', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const List<String> mockedChannels = <String>[
+        'xyz.luan/audioplayers.global',
+        'xyz.luan/audioplayers',
+        'com.llfbandit.record/messages',
+        'com.kitt.project/android_auto',
+      ];
+      for (final String ch in mockedChannels) {
+        messenger.setMockMethodCallHandler(MethodChannel(ch), (_) async => null);
+      }
+      addTearDown(() {
+        for (final String ch in mockedChannels) {
+          messenger.setMockMethodCallHandler(MethodChannel(ch), null);
+        }
+      });
+
+      final HomeController ctrl = HomeController();
+
+      // 1. Toque manual em TURBO BOOST
+      ctrl.activateGadget(GadgetType.turboBoost, announceToGemini: true);
+      expect(ctrl.gadgetRunId, 1);
+
+      // 2. Simula Gemini ecoando trigger_turbo_boost logo após o toque manual
+      final Map<String, dynamic> echoRes = await ctrl.handleToolCallForTest(
+        const GeminiToolCall(
+          id: 'call_echo_1',
+          name: 'trigger_turbo_boost',
+          args: <String, dynamic>{},
+        ),
+      );
+      expect(echoRes['status'], 'already_executed_by_panel');
+      expect(ctrl.gadgetRunId, 1);
+
+      // 3. Simula toque manual em P1 seguido de eco trigger_system_effect('p1')
+      ctrl.triggerDashboardButton('p1');
+      final Map<String, dynamic> dashEchoRes = await ctrl.handleToolCallForTest(
+        const GeminiToolCall(
+          id: 'call_echo_2',
+          name: 'trigger_system_effect',
+          args: <String, dynamic>{'effect': 'p1'},
+        ),
+      );
+      expect(dashEchoRes['status'], 'already_executed_by_panel');
+
+      // 4. Simula duplicação do mesmo call.id pelo WebSocket
+      final Map<String, dynamic> dupRes = await ctrl.handleToolCallForTest(
+        const GeminiToolCall(
+          id: 'call_echo_2',
+          name: 'trigger_system_effect',
+          args: <String, dynamic>{'effect': 'p1'},
+        ),
+      );
+      expect(dupRes['status'], 'duplicate_call_ignored');
+
+      ctrl.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+  });
+
+  group('GeminiLiveClient protocol safety (1007 CONTENT_TYPE_AUDIO)', () {
+    test('buffers silent contexts into next complete turn and filters thought parts', () async {
+      final GeminiLiveClient client = GeminiLiveClient();
+      final List<String> transcripts = <String>[];
+      final sub = client.transcripts.listen(transcripts.add);
+
+      // Contexto silencioso acumulado e mesclado no próximo turno completo
+      client.sendSilentContext('[MODO SURVEILLANCE]');
+      final String merged = client.consumeSilentContextsForTest('Confirme o modo.');
+      expect(merged, contains('[MODO SURVEILLANCE]'));
+      expect(merged, contains('Confirme o modo.'));
+      // Fila de contexto silencioso foi limpa após consumo
+      expect(client.consumeSilentContextsForTest('Próximo'), 'Próximo');
+
+      // Parte com thought: true deve ser ignorada; outputTranscription deve ser emitida
+      client.handleIncomingMessageForTest(
+        '{"serverContent":{"modelTurn":{"parts":[{"thought":true,"text":"**Confirming Key Data Points**"}]},"outputTranscription":{"text":"Modo Vigilância ativado, Michael."},"turnComplete":true}}',
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(transcripts, <String>['Modo Vigilância ativado, Michael.']);
+
+      await sub.cancel();
+      await client.dispose();
     });
   });
 }

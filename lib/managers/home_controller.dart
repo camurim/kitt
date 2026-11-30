@@ -116,11 +116,19 @@ class HomeController extends ChangeNotifier {
   double _rpmNormalized = 0.22; // 0.0..1.0 (0..10.000 RPM)
   int _speedMph = 55;
 
-  // Proteção anti-repetição / anti-cacofonia de botões do painel
+  // Proteção anti-repetição / anti-cacofonia de botões do painel e eco de toolCall do Gemini
   String? _activeDashboardButton;
   Timer? _dashboardButtonTimer;
   bool _micToggleBusy = false;
   final Map<String, DateTime> _buttonLockUntil = <String, DateTime>{};
+  final Map<String, DateTime> _recentManualActions = <String, DateTime>{};
+  final Set<String> _handledToolCallIds = <String>{};
+  static const Duration _manualEchoSuppressionWindow = Duration(seconds: 10);
+
+  // Reconexão automática em quedas transitórias do WebSocket (ex.: código 1007/1011)
+  Timer? _autoReconnectTimer;
+  int _autoReconnectAttempts = 0;
+  static const int _maxAutoReconnectAttempts = 3;
 
   // Preferência persistida de tela sempre ligada (Wakelock)
   static const String keepScreenOnPrefKey = 'kitt_keep_screen_on';
@@ -156,6 +164,16 @@ class HomeController extends ChangeNotifier {
   void _lockButton(String key, Duration duration) {
     _buttonLockUntil[key] = DateTime.now().add(duration);
   }
+
+  void _recordManualAction(String actionKey) {
+    _recentManualActions[actionKey] = DateTime.now();
+  }
+
+  bool _isRecentManualEcho(String actionKey) {
+    final DateTime? at = _recentManualActions[actionKey];
+    if (at == null) return false;
+    return DateTime.now().difference(at) < _manualEchoSuppressionWindow;
+  }
   double get rpmNormalized => _rpmNormalized;
   int get rpmValue => (_rpmNormalized * 10000).round();
   int get speedMph => _speedMph;
@@ -187,6 +205,8 @@ class HomeController extends ChangeNotifier {
         _connectionState = state;
         if (state == LiveConnectionState.ready) {
           _errorMessage = null;
+          _autoReconnectAttempts = 0;
+          _autoReconnectTimer?.cancel();
           _liveClient.sendSilentContext(
             '[SINCRONIZAÇÃO TEMPORAL]: ${FlagMissionService.buildCurrentDateTimeContext()}',
           );
@@ -194,6 +214,8 @@ class HomeController extends ChangeNotifier {
             _initialBriefingDoneThisSession = true;
             _runInitialMissionBriefing();
           }
+        } else if (state == LiveConnectionState.error) {
+          _scheduleAutoReconnect();
         }
         notifyListeners();
       }),
@@ -497,6 +519,7 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<void> connect() async {
+    _autoReconnectTimer?.cancel();
     _errorMessage = null;
     _flagDossiersMarkdown = await _dossierService.readRawMarkdown();
     notifyListeners();
@@ -508,6 +531,22 @@ class HomeController extends ChangeNotifier {
       auxSlots: _auxSlots,
       flagDossiersMarkdown: _flagDossiersMarkdown,
     );
+  }
+
+  void _scheduleAutoReconnect() {
+    if (KittConfig.geminiApiKey.trim().isEmpty) return;
+    if (_autoReconnectAttempts >= _maxAutoReconnectAttempts) return;
+    if (_autoReconnectTimer?.isActive == true) return;
+
+    _autoReconnectAttempts++;
+    final int delayMs = 1500 * (1 << (_autoReconnectAttempts - 1));
+    _autoReconnectTimer = Timer(Duration(milliseconds: delayMs), () async {
+      if (_connectionState == LiveConnectionState.ready ||
+          _connectionState == LiveConnectionState.connecting) {
+        return;
+      }
+      await connect();
+    });
   }
 
   Future<String> saveFlagDossiersRaw(String rawMarkdown) async {
@@ -674,8 +713,13 @@ class HomeController extends ChangeNotifier {
   }
 
   void setOperationMode(DriveMode mode, {bool announceToGemini = false}) {
-    // Evita reacionamento consecutivo do modo já ativo (previne cacofonia/estado inconsistente)
+    // Evita reacionamento consecutivo do modo já ativo ou bounce rápido entre botões
     if (_driveMode == mode) return;
+    if (announceToGemini && _isLocked('mode_switch')) return;
+    if (announceToGemini) {
+      _lockButton('mode_switch', const Duration(milliseconds: 350));
+      _recordManualAction('mode_${mode.apiValue}');
+    }
 
     _driveMode = mode;
     _applyBaselineTelemetry();
@@ -704,7 +748,9 @@ class HomeController extends ChangeNotifier {
 
       if (announceToGemini) {
         _liveClient.sendTextMessage(
-          'O motorista ativou o modo ${mode.label} no painel. Confirme brevemente no personagem do KITT.',
+          '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+          'O motorista ativou o modo ${mode.label} no painel. '
+          'Apenas confirme brevemente em voz alta no personagem do KITT.',
         );
       }
     }
@@ -734,12 +780,21 @@ class HomeController extends ChangeNotifier {
     GadgetType gadget, {
     bool announceToGemini = true,
   }) {
-    // Ignora toques sucessivos no mesmo gadget enquanto ele já está em execução
-    if (_activeGadget == gadget) {
+    final String gadgetLockKey = 'gadget_${gadget.toolName}';
+    // Ignora toques sucessivos no mesmo gadget enquanto ativo ou em cooldown pós-execução
+    if (_activeGadget == gadget || _isLocked(gadgetLockKey)) {
       return <String, dynamic>{
         'status': 'already_active',
         'gadget': gadget.toolName,
       };
+    }
+
+    _lockButton(
+      gadgetLockKey,
+      gadget.duration + const Duration(milliseconds: 1200),
+    );
+    if (announceToGemini) {
+      _recordManualAction(gadgetLockKey);
     }
 
     _gadgetTimer?.cancel();
@@ -823,17 +878,21 @@ class HomeController extends ChangeNotifier {
     if (announceToGemini && _connectionState == LiveConnectionState.ready) {
       final String prompt = switch (gadget) {
         GadgetType.microJam =>
-          'O motorista acionou o MICRO JAM no painel (telemetria: $telemetry). '
-              'Confirme brevemente no personagem do KITT que os sistemas eletrônicos próximos foram bloqueados pela interferência eletromagnética.',
+          '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+              'O motorista acionou o MICRO JAM no painel (telemetria: $telemetry). '
+              'Apenas confirme brevemente em voz alta no personagem do KITT que os sistemas eletrônicos próximos foram bloqueados.',
         GadgetType.skiMode =>
-          'O motorista ativou o SKI MODE no painel (telemetria: $telemetry). '
-              'Alerte brevemente no personagem do KITT sobre a manobra em duas rodas inclinada a 45 graus.',
+          '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+              'O motorista ativou o SKI MODE no painel (telemetria: $telemetry). '
+              'Apenas alerte brevemente em voz alta no personagem do KITT sobre a manobra em duas rodas inclinada a 45 graus.',
         GadgetType.scanner =>
-          'O motorista acionou o SCANNER estrutural no painel (telemetria: $telemetry). '
-              'Relate brevemente em voz alta no personagem do KITT o resultado da varredura estrutural e tática.',
+          '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+              'O motorista acionou o SCANNER estrutural no painel (telemetria: $telemetry). '
+              'Apenas relate brevemente em voz alta no personagem do KITT o resultado da varredura estrutural e tática.',
         _ =>
-          'O motorista acionou manualmente o gadget ${gadget.label} no painel '
-              '(telemetria: $telemetry). Reaja brevemente como KITT com sarcasmo ou precisão técnica.',
+          '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+              'O motorista acionou manualmente o gadget ${gadget.label} no painel '
+              '(telemetria: $telemetry). Apenas reaja brevemente em voz alta como KITT com sarcasmo ou precisão técnica.',
       };
       _liveClient.sendTextMessage(prompt);
     }
@@ -920,6 +979,7 @@ class HomeController extends ChangeNotifier {
     }
     _activeDashboardButton = lower;
     _lockButton('dash_$lower', const Duration(seconds: 4));
+    _recordManualAction('dash_$lower');
     _dashboardButtonTimer?.cancel();
     _dashboardButtonTimer = Timer(const Duration(seconds: 4), () {
       if (_activeDashboardButton == lower) {
@@ -936,7 +996,9 @@ class HomeController extends ChangeNotifier {
     );
     if (_connectionState == LiveConnectionState.ready) {
       _liveClient.sendTextMessage(
-        'O motorista acionou o botão auxiliar ${code.toUpperCase()} no painel. Responda brevemente como KITT.',
+        '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
+        'O motorista acionou o botão auxiliar ${code.toUpperCase()} no painel. '
+        'Apenas responda brevemente em voz alta como KITT.',
       );
     }
     notifyListeners();
@@ -1019,6 +1081,9 @@ class HomeController extends ChangeNotifier {
       };
     }
     _lockButton(auxLockKey, const Duration(seconds: 3));
+    if (announceToGemini) {
+      _recordManualAction(auxLockKey);
+    }
 
     HapticFeedback.mediumImpact();
     _audioEngine.playSfxAsset('audio/aux_launch.mp3');
@@ -1039,8 +1104,9 @@ class HomeController extends ChangeNotifier {
 
     if (announceToGemini && _connectionState == LiveConnectionState.ready) {
       _liveClient.sendTextMessage(
+        '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
         'O motorista acionou o botão auxiliar ${slot.slotNumber} (${slot.displayLabel} - $appLabel). '
-        'Confirme brevemente no personagem do KITT.',
+        'Apenas confirme brevemente em voz alta no personagem do KITT.',
       );
     }
 
@@ -1078,16 +1144,84 @@ class HomeController extends ChangeNotifier {
     }
 
     if (announceToGemini && _connectionState == LiveConnectionState.ready) {
+      _recordManualAction('make_phone_call');
       _liveClient.sendTextMessage(
+        '[AÇÃO JÁ EXECUTADA PELO PAINEL — NÃO CHAME FERRAMENTAS]: '
         'O motorista acionou o Commlink telefônico (${res.message}). '
-        'Confirme brevemente no personagem do KITT.',
+        'Apenas confirme brevemente em voz alta no personagem do KITT.',
       );
     }
 
     return res;
   }
 
-  Future<void> _handleToolCall(GeminiToolCall call) async {
+  /// Verifica se um toolCall do Gemini é eco de uma ação manual recém-acionada
+  /// no painel (ex.: modelo chamando a ferramenta ou microfone captando o eco da
+  /// confirmação falada pelo próprio KITT).
+  String? _echoKeyForToolCall(GeminiToolCall call) {
+    return switch (call.name) {
+      'set_operation_mode' || 'set_drive_mode' =>
+        'mode_${DriveMode.fromApiValue(call.args['mode'] as String?).apiValue}',
+      'deploy_oil_slick' => 'gadget_${GadgetType.oilSlick.toolName}',
+      'activate_smoke_screen' => 'gadget_${GadgetType.smokeScreen.toolName}',
+      'trigger_turbo_boost' || 'activate_turbo_boost' =>
+        'gadget_${GadgetType.turboBoost.toolName}',
+      'trigger_micro_jam' => 'gadget_${GadgetType.microJam.toolName}',
+      'activate_ski_mode' => 'gadget_${GadgetType.skiMode.toolName}',
+      'run_structural_scan' => 'gadget_${GadgetType.scanner.toolName}',
+      'trigger_system_effect' => () {
+          final String eff =
+              (call.args['effect'] as String? ?? 'p1').toLowerCase();
+          return eff == 'oil'
+              ? 'gadget_${GadgetType.oilSlick.toolName}'
+              : 'dash_$eff';
+        }(),
+      'launch_aux_app' => () {
+          final num? rawSlot = call.args['slotNumber'] as num?;
+          final AuxSlotConfig? slot = AuxAppsManager.resolveSlot(
+            _auxSlots,
+            slotNumber: rawSlot?.toInt(),
+            query: call.args['labelOrApp'] as String?,
+          );
+          return slot != null ? 'aux_${slot.slotNumber}' : null;
+        }(),
+      'make_phone_call' => 'make_phone_call',
+      _ => null,
+    };
+  }
+
+  @visibleForTesting
+  Future<Map<String, dynamic>> handleToolCallForTest(GeminiToolCall call) =>
+      _handleToolCall(call);
+
+  Future<Map<String, dynamic>> _handleToolCall(GeminiToolCall call) async {
+    // Deduplica chamadas repetidas com o mesmo call.id
+    if (call.id.isNotEmpty) {
+      if (_handledToolCallIds.contains(call.id)) {
+        return const <String, dynamic>{'status': 'duplicate_call_ignored'};
+      }
+      _handledToolCallIds.add(call.id);
+      if (_handledToolCallIds.length > 64) {
+        _handledToolCallIds.remove(_handledToolCallIds.first);
+      }
+    }
+
+    // Suprime eco de ferramenta disparado logo após acionamento manual no painel
+    final String? echoKey = _echoKeyForToolCall(call);
+    if (echoKey != null && _isRecentManualEcho(echoKey)) {
+      final Map<String, dynamic> suppressed = <String, dynamic>{
+        'status': 'already_executed_by_panel',
+        'message':
+            'Ação já executada manualmente pelo painel. Não repita nem reexecute.',
+      };
+      _liveClient.sendToolResponse(
+        callId: call.id,
+        name: call.name,
+        response: suppressed,
+      );
+      return suppressed;
+    }
+
     Map<String, dynamic> result;
 
     switch (call.name) {
@@ -1307,13 +1441,21 @@ class HomeController extends ChangeNotifier {
         break;
 
       case 'trigger_system_effect':
-        final String effect = call.args['effect'] as String? ?? 'p1';
+        final String effect =
+            (call.args['effect'] as String? ?? 'p1').toLowerCase();
         if (effect == 'oil') {
           result = activateGadget(
             GadgetType.oilSlick,
             announceToGemini: false,
           );
+        } else if (_activeDashboardButton == effect ||
+            _isLocked('dash_$effect')) {
+          result = <String, dynamic>{
+            'status': 'already_active',
+            'effect': effect,
+          };
         } else {
+          _lockButton('dash_$effect', const Duration(seconds: 4));
           _audioEngine.playSfxAsset('audio/$effect.mp3');
           _setTransientAction(
             code: effect,
@@ -1339,6 +1481,7 @@ class HomeController extends ChangeNotifier {
       name: call.name,
       response: result,
     );
+    return result;
   }
 
   void _setTransientAction({
@@ -1410,6 +1553,7 @@ class HomeController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _autoReconnectTimer?.cancel();
     _androidAutoBridge.dispose();
     _notificationFilter.dispose();
     _transmissionQueue.clear();
